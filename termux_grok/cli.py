@@ -9,12 +9,17 @@ from . import __version__
 
 
 def cmd_otp(a) -> int:
+    import threading
     import time
     from . import mail, otp
     accounts = mail.load_accounts(a.accounts_file)
     if a.only:
         accounts = [x for x in accounts if a.only.lower() in x.user.lower()]
     started_at = time.time()
+    warm = None
+    if a.copy:
+        warm = threading.Thread(target=otp.warmup_clipboard, daemon=True)
+        warm.start()
     if not a.quiet:
         print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
         print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...",
@@ -23,9 +28,14 @@ def cmd_otp(a) -> int:
     if not res:
         print("timeout: no code received", file=sys.stderr)
         return 1
-    print(res["code"])
+    # Print the code first so a slow clipboard never delays seeing it.
+    print(res["code"], flush=True)
+    printed_at = time.time()
+    printed_s = printed_at - res.get("received_at", printed_at)
     copy_s = type_s = None
     if a.copy:
+        if warm is not None:
+            warm.join(timeout=20)
         t0 = time.time()
         otp.copy_to_clipboard(res["code"])
         copy_s = time.time() - t0
@@ -43,6 +53,7 @@ def cmd_otp(a) -> int:
             started_at=started_at,
             received_at=res.get("received_at", finished_at),
             finished_at=finished_at,
+            printed_s=printed_s,
             copy_s=copy_s,
             type_s=type_s,
             mail_date=res.get("date") or "",

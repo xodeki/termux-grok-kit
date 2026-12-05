@@ -41,6 +41,7 @@ def format_timing_report(
     finished_at: float,
     copy_s: float | None = None,
     type_s: float | None = None,
+    printed_s: float | None = None,
     mail_date: str | None = None,
 ) -> list[str]:
     """Human-readable timing lines (no account addresses)."""
@@ -53,6 +54,8 @@ def format_timing_report(
         lines.append(
             f"mail {format_local_time(received_at - delay)} → received in {delay:.2f}s"
         )
+    if printed_s is not None:
+        lines.append(f"printed in {printed_s:.2f}s")
     if copy_s is not None:
         lines.append(f"copied in {copy_s:.2f}s")
     if type_s is not None:
@@ -63,15 +66,48 @@ def format_timing_report(
 
 def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: threading.Lock) -> None:
     deadline = time.time() + timeout
-    m, nxt = None, 0
-    while not STOP.is_set() and time.time() < deadline:
-        try:
-            if m is None:
-                m = mail.connect(acct)
-                nxt = mail.uidnext(m)
-            new = mail.uidnext(m)
-            if new > nxt:
-                for uid in range(new - 1, nxt - 1, -1):  # newest first
+    m = None
+    nxt = 0
+    use_idle = None
+    try:
+        while not STOP.is_set() and time.time() < deadline:
+            try:
+                if m is None:
+                    m = mail.connect(acct)
+                    nxt = mail.uidnext(m)
+                    if use_idle is None:
+                        use_idle = mail.supports_idle(m)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                if use_idle:
+                    try:
+                        mail.idle_wait(
+                            m,
+                            timeout=min(remaining, mail.IDLE_SLICE),
+                            should_stop=STOP.is_set,
+                        )
+                    except mail.IdleUnsupported:
+                        use_idle = False
+                        continue
+                else:
+                    # Short-interval NOOP + UIDNEXT poll (old otp_idle.py used 0.5s).
+                    end_cycle = time.time() + min(60.0, remaining)
+                    saw = False
+                    while not STOP.is_set() and time.time() < end_cycle:
+                        new = mail.uidnext(m)
+                        if new > nxt:
+                            saw = True
+                            break
+                        time.sleep(poll)
+                    if not saw and (STOP.is_set() or time.time() >= deadline):
+                        break
+                if STOP.is_set():
+                    break
+                new = mail.uidnext(m)
+                if new <= nxt:
+                    continue
+                for uid in range(new - 1, nxt - 1, -1):  # newest first; never rescan older UIDs
                     msg = mail.fetch_message(m, uid)
                     if msg is None:
                         continue
@@ -89,23 +125,23 @@ def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: 
                                 STOP.set()
                         return
                 nxt = new
-            time.sleep(poll)
-        except Exception:
-            try:
-                if m:
-                    m.logout()
             except Exception:
-                pass
-            m = None
-            time.sleep(1.0)
-    try:
-        if m:
-            m.logout()
-    except Exception:
-        pass
+                try:
+                    if m:
+                        m.logout()
+                except Exception:
+                    pass
+                m = None
+                time.sleep(1.0)
+    finally:
+        try:
+            if m:
+                m.logout()
+        except Exception:
+            pass
 
 
-def wait_for_code(accounts: list[mail.Account], timeout: float = 300.0, poll: float = 1.0) -> dict | None:
+def wait_for_code(accounts: list[mail.Account], timeout: float = 300.0, poll: float = 0.5) -> dict | None:
     """Watch all accounts in parallel; return a result dict or None on timeout.
 
     On success the dict has: code, account, subject, date, received_at.
@@ -122,8 +158,31 @@ def wait_for_code(accounts: list[mail.Account], timeout: float = 300.0, poll: fl
     return result or None
 
 
-def copy_to_clipboard(code: str) -> None:
-    subprocess.run(["termux-clipboard-set", code], check=False)
+def warmup_clipboard(timeout: float = 20.0) -> None:
+    """Start Termux:API so a later termux-clipboard-set is not a cold launch.
+
+    termux-clipboard-set can take several seconds on first use. Call this in a
+    background thread as soon as `otp --copy` starts, while IMAP is connecting.
+    """
+    try:
+        r = subprocess.run(
+            ["termux-clipboard-get"], capture_output=True, timeout=timeout,
+        )
+        # Also warm the setter by writing back the same value (do not print it).
+        if r.returncode == 0 and r.stdout is not None and len(r.stdout) < 10000:
+            subprocess.run(
+                ["termux-clipboard-set", r.stdout.decode("utf-8", "replace")],
+                timeout=timeout, check=False, capture_output=True,
+            )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def copy_to_clipboard(code: str, timeout: float = 20.0) -> None:
+    subprocess.run(
+        ["termux-clipboard-set", code],
+        check=False, timeout=timeout, capture_output=True,
+    )
 
 
 def vibrate(ms: int = 200) -> None:

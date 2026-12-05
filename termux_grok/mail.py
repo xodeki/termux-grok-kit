@@ -13,7 +13,10 @@ import email
 import imaplib
 import os
 import re
+import select
+import socket
 import stat
+import time
 from dataclasses import dataclass
 from email.header import decode_header, make_header
 from email.message import Message
@@ -68,14 +71,14 @@ def load_accounts(accounts_file: str | None) -> list[Account]:
     return accts
 
 
-def connect(acct: Account) -> imaplib.IMAP4_SSL:
+def connect(acct: Account) -> imaplib.IMAP4:
     m = imaplib.IMAP4_SSL(acct.host)
     m.login(acct.user, acct.password)
     m.select("INBOX", readonly=True)
     return m
 
 
-def uidnext(m: imaplib.IMAP4_SSL) -> int:
+def uidnext(m: imaplib.IMAP4) -> int:
     m.noop()
     _, d = m.status("INBOX", "(UIDNEXT)")
     return int(re.search(rb"UIDNEXT (\d+)", d[0]).group(1))
@@ -97,7 +100,10 @@ def body_text(msg: Message) -> str:
             plain += text
         else:
             html += re.sub(r"<[^>]+>", " ", text)
-    return plain or html
+    got = plain or html
+    if got:
+        return got
+    return getattr(msg, "_text_preview", "") or ""
 
 
 def extract_code(subject: str, body: str) -> str | None:
@@ -110,11 +116,136 @@ def extract_code(subject: str, body: str) -> str | None:
     return m.group(1) if m else None
 
 
-def fetch_message(m: imaplib.IMAP4_SSL, uid: int) -> Message | None:
-    _, data = m.uid("FETCH", str(uid), "(BODY.PEEK[])")  # PEEK: does not mark as read
-    if not data or not isinstance(data[0], tuple):
+# Peek headers + the first 16 KiB of text only (no attachments). PEEK does not mark as read.
+FETCH_SPEC = "(BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.16384>)"
+FETCH_TEXT_LIMIT = 16384
+IDLE_SLICE = 28 * 60  # re-IDLE before the common 29–30 min server cutoff
+
+
+class IdleUnsupported(RuntimeError):
+    """Server rejected IDLE; caller should fall back to NOOP polling."""
+
+
+def fetch_literals(data) -> list[bytes]:
+    """Collect literal payloads from an imaplib FETCH response list."""
+    parts: list[bytes] = []
+    if not data:
+        return parts
+    for item in data:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            parts.append(bytes(item[1]))
+    return parts
+
+
+def message_from_header_and_text(header: bytes, text: bytes = b"") -> Message:
+    if not header.endswith(b"\n\n") and not header.endswith(b"\r\n\r\n"):
+        header = header.rstrip() + b"\r\n\r\n"
+    msg = email.message_from_bytes(header + text)
+    preview = text.decode("utf-8", "ignore") if text else ""
+    setattr(msg, "_text_preview", preview)
+    return msg
+
+
+def fetch_message(m: imaplib.IMAP4, uid: int) -> Message | None:
+    typ, data = m.uid("FETCH", str(uid), FETCH_SPEC)
+    if typ != "OK":
         return None
-    return email.message_from_bytes(data[0][1])
+    parts = fetch_literals(data)
+    if not parts:
+        return None
+    header = parts[0]
+    text = parts[1] if len(parts) > 1 else b""
+    return message_from_header_and_text(header, text)
+
+
+def supports_idle(m: imaplib.IMAP4) -> bool:
+    caps = m.capabilities or ()
+    names = [(c.decode() if isinstance(c, bytes) else str(c)).upper() for c in caps]
+    return "IDLE" in names
+
+
+def _tag_bytes(tag) -> bytes:
+    return tag if isinstance(tag, bytes) else str(tag).encode("ascii")
+
+
+def idle_wait(m: imaplib.IMAP4, timeout: float = 60.0, should_stop=None) -> bool:
+    """Block in IMAP IDLE until the mailbox may have changed, or timeout.
+
+    Returns True if the server sent EXISTS/RECENT/EXPUNGE/FETCH, False on
+    timeout or should_stop. Raises IdleUnsupported if IDLE is rejected, and
+    OSError/imaplib.error on a dropped connection. Always sends DONE if the
+    continuation was accepted, so the connection stays usable.
+    """
+    if timeout <= 0:
+        return False
+    if not supports_idle(m):
+        raise IdleUnsupported("server has no IDLE capability")
+
+    sock = m.socket()
+    old_timeout = sock.gettimeout()
+    tag = m._new_tag()
+    tag_b = _tag_bytes(tag)
+    started = False
+    changed = False
+    try:
+        m.send(tag_b + b" IDLE\r\n")
+        sock.settimeout(15.0)
+        line = m.readline()
+        if not line:
+            raise ConnectionError("IMAP connection closed during IDLE")
+        if not line.startswith(b"+"):
+            # consume a tagged NO/BAD if present
+            if line.startswith(tag_b):
+                m.tagged_commands.pop(tag, None)
+            raise IdleUnsupported(line.decode("utf-8", "replace").strip())
+        started = True
+        deadline = time.time() + timeout
+        while True:
+            if should_stop is not None and should_stop():
+                break
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            slice_t = min(1.0, remaining)
+            sock.settimeout(slice_t)
+            try:
+                ready, _, _ = select.select([sock], [], [], slice_t)
+            except (ValueError, OSError):
+                ready = [sock]  # fall through to readline with timeout
+            if not ready:
+                continue
+            try:
+                line = m.readline()
+            except (TimeoutError, socket.timeout):
+                continue
+            if not line:
+                raise ConnectionError("IMAP connection closed during IDLE")
+            u = line.upper()
+            if b"EXISTS" in u or b"RECENT" in u or b"EXPUNGE" in u or b"FETCH" in u:
+                changed = True
+                break
+    finally:
+        if started:
+            try:
+                sock.settimeout(15.0)
+                m.send(b"DONE\r\n")
+                while True:
+                    line = m.readline()
+                    if not line:
+                        break
+                    u = line.upper()
+                    if b"EXISTS" in u or b"RECENT" in u or b"EXPUNGE" in u or b"FETCH" in u:
+                        changed = True
+                    if line.startswith(tag_b):
+                        break
+            except Exception:
+                pass
+        m.tagged_commands.pop(tag, None)
+        try:
+            sock.settimeout(old_timeout)
+        except Exception:
+            pass
+    return changed
 
 
 def recent_messages(acct: Account, limit: int = 10) -> list[tuple[str, str, str]]:

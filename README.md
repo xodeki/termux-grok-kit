@@ -83,11 +83,14 @@ Waiting up to 300s for a one-time code on 1 account(s)...
 150737
 received 05:55:12.345 (waited 8.21s)
 mail 05:55:07.000 → received in 5.35s
-copied in 0.12s
-total 8.33s
+printed in 0.01s
+copied in 0.15s
+total 8.37s
 ```
 
-With `--type` the middle action line is `typed in 0.45s` instead of (or as well as) `copied in ...`. If the message has a parseable `Date` header, the `mail ... → received in ...` line is the delay from that timestamp to when the code was seen.
+With `--type` the middle action line is `typed in 0.45s` instead of (or as well as) `copied in ...`. `printed` is the time from detecting the code to writing it to stdout (the code is printed *before* the clipboard is set). If the message has a parseable `Date` header, `mail ... → received in ...` is that header versus when this tool saw the message. The `Date` field only has one-second precision, and delay inside the provider (Gmail etc.) is outside this tool's control — so that number is not the same as IMAP detection latency.
+
+Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the server supports it (re-IDLE before 29 minutes, reconnect on drop), otherwise a 0.5 s NOOP/`UIDNEXT` poll like the earlier Termux helper. Only new UIDs are fetched (`BODY.PEEK` of headers + the first 16 KiB of text). `--copy` starts Termux:API in the background at launch so `termux-clipboard-set` is not a multi-second cold start.
 
 ### Tests
 
@@ -168,11 +171,14 @@ Waiting up to 300s for a one-time code on 1 account(s)...
 150737
 received 05:55:12.345 (waited 8.21s)
 mail 05:55:07.000 → received in 5.35s
-copied in 0.12s
-total 8.33s
+printed in 0.01s
+copied in 0.15s
+total 8.37s
 ```
 
-`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。メールの `Date` ヘッダーが読める場合は、送信時刻からコード検知までの遅れも表示します。
+`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（クリップボードへのコピーより先に表示します）。`mail ... → received in ...` はメールの `Date` ヘッダーと、このツールがメッセージを見た時刻の差です。`Date` は秒単位までしかなく、Gmail などの配送遅れはこちらでは制御できないので、IMAPの検知速度そのものではありません。
+
+検知はアカウントごとにIMAP接続を維持し、サーバーが対応していれば **IMAP IDLE**（29分以内に再IDLE、切断時は再接続）、非対応なら 0.5 秒間隔の NOOP/`UIDNEXT` ポーリングです。新しいUIDだけを取得します（ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。`--copy` は開始時に Termux:API を裏で起動しておき、`termux-clipboard-set` の初回起動で数秒待たないようにします。
 
 ### Grok API の使い方
 
