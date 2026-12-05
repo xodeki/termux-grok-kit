@@ -8,7 +8,8 @@ import time
 import unittest
 
 from termux_grok import mail
-from termux_grok.otp import format_timing_report, warmup_clipboard
+from email.header import Header
+from termux_grok.otp import format_timing_report, warmup_termux_api
 
 
 HEADER = (
@@ -201,6 +202,40 @@ class FetchHelpers(unittest.TestCase):
         self.assertEqual(mail.extract_code(mail.subject_of(msg), mail.body_text(msg)), "123456")
         self.assertIn("06:03:47", msg.get("Date", ""))
 
+    def test_encoded_subject(self):
+        enc = Header("認証コード", "utf-8").encode()
+        header = (
+            b"From: sender@example.com\r\n"
+            + f"Subject: {enc}\r\n".encode()
+            + b"Date: Sun, 06 Dec 2026 06:03:47 +0900\r\n\r\n"
+        )
+        msg = mail.message_from_header_and_text(header, b"Your verification code is 123456\n")
+        self.assertEqual(mail.subject_of(msg), "認証コード")
+        self.assertEqual(mail.extract_code(mail.subject_of(msg), mail.body_text(msg)), "123456")
+
+    def test_folded_encoded_subject(self):
+        p1 = Header("認証コード", "utf-8").encode()
+        p2 = Header("のお知らせ", "utf-8").encode()
+        header = (
+            b"From: sender@example.com\r\n"
+            + f"Subject: {p1}\r\n {p2}\r\n".encode()
+            + b"Date: Sun, 06 Dec 2026 06:03:47 +0900\r\n\r\n"
+        )
+        msg = mail.message_from_header_and_text(header, b"code 654321")
+        self.assertEqual(mail.subject_of(msg), "認証コードのお知らせ")
+        # even if the parsed Subject header were missing, raw-bytes fallback works
+        msg.get = lambda *a, **k: ""  # type: ignore
+        self.assertEqual(mail.subject_of(msg), "認証コードのお知らせ")
+
+    def test_utf8_raw_subject(self):
+        header = (
+            "From: sender@example.com\r\n"
+            "Subject: 認証コード\r\n"
+            "Date: Sun, 06 Dec 2026 06:03:47 +0900\r\n\r\n"
+        ).encode()
+        msg = mail.message_from_header_and_text(header, b"hi")
+        self.assertEqual(mail.subject_of(msg), "認証コード")
+
     def test_fetch_spec_is_limited_peek(self):
         self.assertIn("BODY.PEEK[HEADER]", mail.FETCH_SPEC)
         self.assertIn("BODY.PEEK[TEXT]<0.16384>", mail.FETCH_SPEC)
@@ -271,8 +306,9 @@ class IdleAndFetch(unittest.TestCase):
             mail.idle_wait(m, timeout=2.0)
 
     def test_warmup_missing_binary_is_silent(self):
-        # Must not raise if termux-clipboard-* is absent (this Linux box).
-        warmup_clipboard(timeout=1.0)
+        # Must not raise if termux-battery-status is absent (this Linux box).
+        # Must not touch the clipboard.
+        warmup_termux_api(timeout=1.0)
 
     def test_printed_timing_line(self):
         lines = format_timing_report(

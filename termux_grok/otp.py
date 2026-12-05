@@ -158,24 +158,27 @@ def wait_for_code(accounts: list[mail.Account], timeout: float = 300.0, poll: fl
     return result or None
 
 
-def warmup_clipboard(timeout: float = 20.0) -> None:
-    """Start Termux:API so a later termux-clipboard-set is not a cold launch.
+def warmup_termux_api(timeout: float = 20.0) -> None:
+    """Pre-spawn Termux:API without touching the clipboard.
 
-    termux-clipboard-set can take several seconds on first use. Call this in a
-    background thread as soon as `otp --copy` starts, while IMAP is connecting.
+    `termux-clipboard-get` / `termux-clipboard-set` at startup are avoided:
+    a write shows Android's copy toast, and on Android 13+ a read can show a
+    'pasted from' toast. `termux-battery-status` is a harmless probe that only
+    starts the API process. It does not remove the 1–3 s typical cost of a
+    later `termux-clipboard-set`.
     """
     try:
-        r = subprocess.run(
-            ["termux-clipboard-get"], capture_output=True, timeout=timeout,
+        subprocess.run(
+            ["termux-battery-status"],
+            capture_output=True, timeout=timeout, check=False,
         )
-        # Also warm the setter by writing back the same value (do not print it).
-        if r.returncode == 0 and r.stdout is not None and len(r.stdout) < 10000:
-            subprocess.run(
-                ["termux-clipboard-set", r.stdout.decode("utf-8", "replace")],
-                timeout=timeout, check=False, capture_output=True,
-            )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         pass
+
+
+def warmup_clipboard(timeout: float = 20.0) -> None:
+    """Deprecated alias; does not read or write the clipboard."""
+    warmup_termux_api(timeout)
 
 
 def copy_to_clipboard(code: str, timeout: float = 20.0) -> None:

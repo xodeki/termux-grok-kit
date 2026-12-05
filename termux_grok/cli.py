@@ -16,10 +16,9 @@ def cmd_otp(a) -> int:
     if a.only:
         accounts = [x for x in accounts if a.only.lower() in x.user.lower()]
     started_at = time.time()
-    warm = None
     if a.copy:
-        warm = threading.Thread(target=otp.warmup_clipboard, daemon=True)
-        warm.start()
+        # Harmless Termux:API probe only — never reads or writes the clipboard.
+        threading.Thread(target=otp.warmup_termux_api, daemon=True).start()
     if not a.quiet:
         print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
         print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...",
@@ -32,13 +31,18 @@ def cmd_otp(a) -> int:
     print(res["code"], flush=True)
     printed_at = time.time()
     printed_s = printed_at - res.get("received_at", printed_at)
-    copy_s = type_s = None
+    type_s = None
+    copy_box: dict = {}
+    copy_thread = None
     if a.copy:
-        if warm is not None:
-            warm.join(timeout=20)
-        t0 = time.time()
-        otp.copy_to_clipboard(res["code"])
-        copy_s = time.time() - t0
+        def _copy():
+            t0 = time.time()
+            try:
+                otp.copy_to_clipboard(res["code"])
+            finally:
+                copy_box["s"] = time.time() - t0
+        copy_thread = threading.Thread(target=_copy, daemon=True)
+        copy_thread.start()
     if a.type:
         from .shizuku import Rish
         t0 = time.time()
@@ -47,19 +51,22 @@ def cmd_otp(a) -> int:
         type_s = time.time() - t0
     if a.vibrate:
         otp.vibrate()
-    finished_at = time.time()
+    finished_at = time.time()  # does not wait for Termux:API clipboard
     if not a.quiet:
         for line in otp.format_timing_report(
             started_at=started_at,
             received_at=res.get("received_at", finished_at),
             finished_at=finished_at,
             printed_s=printed_s,
-            copy_s=copy_s,
             type_s=type_s,
             mail_date=res.get("date") or "",
         ):
             print(line, file=sys.stderr)
         print(f"(from {res['account']}: {res['subject']})", file=sys.stderr)
+    if copy_thread is not None:
+        copy_thread.join(timeout=20)
+        if not a.quiet and "s" in copy_box:
+            print(f"copied in {copy_box['s']:.2f}s", file=sys.stderr)
     return 0
 
 

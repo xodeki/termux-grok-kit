@@ -88,9 +88,11 @@ copied in 0.15s
 total 8.37s
 ```
 
-With `--type` the middle action line is `typed in 0.45s` instead of (or as well as) `copied in ...`. `printed` is the time from detecting the code to writing it to stdout (the code is printed *before* the clipboard is set). If the message has a parseable `Date` header, `mail ... → received in ...` is that header versus when this tool saw the message. The `Date` field only has one-second precision, and delay inside the provider (Gmail etc.) is outside this tool's control — so that number is not the same as IMAP detection latency.
+With `--type` the middle action line is `typed in 0.45s`. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script. For the fastest path into a focused field, use `--type` (Shizuku/`rish`), which is what the earlier Termux helper did.
 
-Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the server supports it (re-IDLE before 29 minutes, reconnect on drop), otherwise a 0.5 s NOOP/`UIDNEXT` poll like the earlier Termux helper. Only new UIDs are fetched (`BODY.PEEK` of headers + the first 16 KiB of text). `--copy` starts Termux:API in the background at launch so `termux-clipboard-set` is not a multi-second cold start.
+Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only. If the message has a parseable `Date` header, `mail ... → received in ...` is that header versus when this tool saw the message. The `Date` field only has one-second precision, and delay inside the provider (Gmail etc.) is outside this tool's control — so that number is not the same as IMAP detection latency.
+
+Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the server supports it (re-IDLE before 29 minutes, reconnect on drop), otherwise a 0.5 s NOOP/`UIDNEXT` poll like the earlier Termux helper. Only new UIDs are fetched (`BODY.PEEK` of headers + the first 16 KiB of text).
 
 ### Tests
 
@@ -176,9 +178,11 @@ copied in 0.15s
 total 8.37s
 ```
 
-`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（クリップボードへのコピーより先に表示します）。`mail ... → received in ...` はメールの `Date` ヘッダーと、このツールがメッセージを見た時刻の差です。`Date` は秒単位までしかなく、Gmail などの配送遅れはこちらでは制御できないので、IMAPの検知速度そのものではありません。
+`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。入力欄へすぐ入れたいときは、以前の Termux ヘルパーと同様に `--type`（Shizuku/`rish`）を使ってください。
 
-検知はアカウントごとにIMAP接続を維持し、サーバーが対応していれば **IMAP IDLE**（29分以内に再IDLE、切断時は再接続）、非対応なら 0.5 秒間隔の NOOP/`UIDNEXT` ポーリングです。新しいUIDだけを取得します（ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。`--copy` は開始時に Termux:API を裏で起動しておき、`termux-clipboard-set` の初回起動で数秒待たないようにします。
+起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。`mail ... → received in ...` はメールの `Date` ヘッダーと、このツールがメッセージを見た時刻の差です。`Date` は秒単位までしかなく、Gmail などの配送遅れはこちらでは制御できないので、IMAPの検知速度そのものではありません。
+
+検知はアカウントごとにIMAP接続を維持し、サーバーが対応していれば **IMAP IDLE**（29分以内に再IDLE、切断時は再接続）、非対応なら 0.5 秒間隔の NOOP/`UIDNEXT` ポーリングです。新しいUIDだけを取得します（ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
 
 ### Grok API の使い方
 

@@ -10,6 +10,7 @@ Credentials come from environment variables or a 0600 accounts file; nothing is 
 from __future__ import annotations
 
 import email
+import email.policy
 import imaplib
 import os
 import re
@@ -84,8 +85,39 @@ def uidnext(m: imaplib.IMAP4) -> int:
     return int(re.search(rb"UIDNEXT (\d+)", d[0]).group(1))
 
 
+def _decode_header_value(value: str) -> str:
+    """Unfold and decode an RFC 2047 header (encoded-words, folded lines)."""
+    value = re.sub(r"\r?\n[ \t]+", " ", value).strip()
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return value
+
+
+def _subject_from_header_bytes(header: bytes) -> str:
+    """Pull Subject out of raw RFC 5322 header bytes (handles folded lines)."""
+    m = re.search(rb"(?im)^Subject:\s*((?:[^\r\n]|\r?\n[ \t])*)", header)
+    if not m:
+        return ""
+    chunk = m.group(1)
+    for enc in ("utf-8", "latin-1"):
+        try:
+            return _decode_header_value(chunk.decode(enc))
+        except UnicodeDecodeError:
+            continue
+    return _decode_header_value(chunk.decode("utf-8", "replace"))
+
+
 def subject_of(msg: Message) -> str:
-    return str(make_header(decode_header(msg.get("Subject", ""))))
+    value = msg.get("Subject")
+    if value is not None and str(value).strip():
+        return _decode_header_value(str(value))
+    raw = getattr(msg, "_raw_headers", None)
+    if raw:
+        return _subject_from_header_bytes(raw)
+    return ""
 
 
 def body_text(msg: Message) -> str:
@@ -138,11 +170,16 @@ def fetch_literals(data) -> list[bytes]:
 
 
 def message_from_header_and_text(header: bytes, text: bytes = b"") -> Message:
+    raw_header = header
     if not header.endswith(b"\n\n") and not header.endswith(b"\r\n\r\n"):
         header = header.rstrip() + b"\r\n\r\n"
-    msg = email.message_from_bytes(header + text)
-    preview = text.decode("utf-8", "ignore") if text else ""
-    setattr(msg, "_text_preview", preview)
+    # policy.default unfolds MIME-encoded / folded headers (e.g. =?UTF-8?B?...?=).
+    try:
+        msg = email.message_from_bytes(header + text, policy=email.policy.default)
+    except Exception:
+        msg = email.message_from_bytes(header + text)
+    setattr(msg, "_raw_headers", raw_header)
+    setattr(msg, "_text_preview", text.decode("utf-8", "ignore") if text else "")
     return msg
 
 
