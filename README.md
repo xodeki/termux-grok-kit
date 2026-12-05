@@ -4,7 +4,7 @@ Small, dependency-free Python tools for **Termux on Android**, built around the 
 
 - `otp` – wait for a one-time code that arrives in *your own* mailbox (IMAP), then print / copy / type it. Runs 100% locally.
 - `triage` – classify and summarise your recent e-mails with **Grok** (Responses API). One-time codes and other long numbers are masked on-device before anything is sent.
-- `screen` – describe the current Android screen with **Grok vision** (screenshot captured through Shizuku/`rish`, or any PNG).
+- `screen` – describe an Android screen with **Grok vision**. By default it uses the newest saved screenshot; `--capture` takes a live shot through Shizuku/`rish`, or pass any PNG with `--image`.
 - `ntp` – show how far your device clock is from NTP time.
 
 Pure standard library (Python ≥ 3.9). No scraping, no purchase automation, no bypassing of any site's protections.
@@ -67,11 +67,14 @@ python -m termux_grok otp --type                     # ...and type the digits in
 python -m termux_grok otp --quiet                    # print only the code (for piping)
 python -m termux_grok triage --dry-run               # see what would be sent to Grok
 python -m termux_grok triage --limit 10 --lang English
-python -m termux_grok screen --prompt "What is on this screen?"
+python -m termux_grok screen --prompt "What is on this screen?"          # newest saved screenshot
+python -m termux_grok screen --capture --prompt "What is on this screen?" # live Shizuku capture
 python -m termux_grok screen --save shot.png --prompt "What is on this screen?"
 python -m termux_grok screen --image shot.png --yes
 python -m termux_grok ntp
 ```
+
+By default `screen` picks the newest `.png` under `/sdcard/Pictures/Screenshots`, `/sdcard/DCIM/Screenshots`, or Termux `~/storage/pictures|dcim/Screenshots` (after `termux-setup-storage`). It prints the file name and age on stderr first, for example `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`. If no saved screenshot is found, it falls back to a live Shizuku capture. Use `--capture` to skip the gallery and always capture the current screen, or `--image PATH` for a specific file.
 
 Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
 
@@ -100,7 +103,7 @@ Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the 
 python -m unittest discover -s tests -v
 ```
 
-The tests cover code extraction, OTP timing-report formatting, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests cover code extraction, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -120,7 +123,7 @@ python -m termux_grok screen --image shot.png --yes --prompt "What is on this sc
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
 * Mail is opened read-only and never marked as read.
 * Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
-* A screenshot can contain private information – review before sending.
+* A screenshot can contain private information – review before sending. By default `screen` may pick an **old** gallery screenshot (it still asks `y/N` unless `--yes`). It prints the file name and age first, and warns more strongly if the file is older than 10 minutes. Confirm you meant that file, or use `--capture` / `--image`.
 
 ## License
 
@@ -134,7 +137,7 @@ Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開�
 
 - `otp` – **自分の**メールボックスに届くワンタイムコードをIMAPで待ち受け、表示・コピー・入力します（処理はすべて端末内）。
 - `triage` – 直近のメールを **Grok** で分類・要約します。ワンタイムコードなど4桁以上の数字は、送信前に端末上で `####` に置き換えます。
-- `screen` – 現在の画面を **Grok のビジョン**で説明します（Shizuku/`rish` でスクリーンショット取得、または任意のPNG）。
+- `screen` – Androidの画面を **Grok のビジョン**で説明します。既定では保存済みの最新スクリーンショットを使い、`--capture` で Shizuku/`rish` によるライブ撮影、`--image` で任意のPNGを指定できます。
 - `ntp` – 端末時計とNTP時刻のずれを表示します。
 
 購入の自動化や、サイト側の保護の回避は行いません。
@@ -160,10 +163,14 @@ python -m termux_grok otp --type            # rish でフォーカス中の欄�
 python -m termux_grok otp --quiet           # コードだけ標準出力へ（パイプ用）
 python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
 python -m termux_grok triage --limit 10
-python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"
+python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"          # 保存済みの最新ショット
+python -m termux_grok screen --capture --prompt "この画面の操作できる部分を教えて" # ライブ撮影（Shizuku）
 python -m termux_grok screen --save shot.png --prompt "この画面の操作できる部分を教えて"
+python -m termux_grok screen --image shot.png --yes
 python -m termux_grok ntp
 ```
+
+`screen` の既定は、`/sdcard/Pictures/Screenshots`、`/sdcard/DCIM/Screenshots`、または Termux の `~/storage/pictures|dcim/Screenshots`（`termux-setup-storage` 後）にある最新の `.png` です。確認の前に、標準エラーへファイル名と経過時間を出します（例: `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`）。保存ショットがなければライブ撮影にフォールバックします。今の画面を必ず撮りたいときは `--capture`、特定のファイルは `--image PATH` です。
 
 `otp` は標準ではコードを標準出力に出し、待ち時間と処理時間を標準エラーに出します（端末のローカル時刻、`HH:MM:SS.mmm`）。`--quiet` を付けるとコードのみです。例:
 
@@ -202,4 +209,4 @@ python -m termux_grok screen --image shot.png --yes --prompt "この画面の操
 
 ### 注意
 
-テストはモックサーバーで行っており、実際のxAI API・メールボックス・`rish` を使った動作は自動テストの対象外です。自分のメールボックスにのみ使用してください。
+テストはモックサーバーで行っており、実際のxAI API・メールボックス・`rish` を使った動作は自動テストの対象外です。自分のメールボックスにのみ使用してください。スクリーンショットには個人情報が写ることがあります。既定ではギャラリーの**古い**画像が選ばれることがあり、10分以上前なら強い警告を出します（`--yes` でなければ `y/N` 確認は残ります）。意図したファイルか確認するか、`--capture` / `--image` を使ってください。

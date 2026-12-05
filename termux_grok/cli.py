@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
+from datetime import datetime
 
 from . import __version__
 
@@ -95,30 +98,54 @@ def cmd_triage(a) -> int:
     return 0
 
 
+DEFAULT_SCREENSHOT_DIRS = (
+    "/sdcard/Pictures/Screenshots",
+    "/sdcard/DCIM/Screenshots",
+    # Termux after termux-setup-storage:
+    os.path.expanduser("~/storage/pictures/Screenshots"),
+    os.path.expanduser("~/storage/dcim/Screenshots"),
+)
+SCREENSHOT_STALE_AFTER = 10 * 60  # seconds; warn but still ask y/N
+
+
 def find_latest_screenshot(dirs=None) -> str | None:
-    import os
-    search_dirs = dirs or [
-        "/sdcard/Pictures/Screenshots",
-        "/sdcard/DCIM/Screenshots",
-        os.path.expanduser("~/storage/pictures/Screenshots"),
-        os.path.expanduser("~/storage/dcim/Screenshots"),
-    ]
+    """Return the newest .png (any case) under the given directories, or None."""
     latest_path = None
     latest_mtime = -1.0
-    for d in search_dirs:
+    for d in (dirs or DEFAULT_SCREENSHOT_DIRS):
         if not os.path.isdir(d):
             continue
         try:
             for name in os.listdir(d):
-                if name.lower().endswith(".png"):
-                    full = os.path.join(d, name)
-                    st = os.stat(full)
-                    if st.st_mtime > latest_mtime:
-                        latest_mtime = st.st_mtime
-                        latest_path = full
+                if not name.lower().endswith(".png"):
+                    continue
+                full = os.path.join(d, name)
+                if not os.path.isfile(full):
+                    continue
+                st = os.stat(full)
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+                    latest_path = full
         except OSError:
             continue
     return latest_path
+
+
+def format_screenshot_age(mtime: float, now: float | None = None) -> str:
+    """Human age plus local clock, e.g. 'taken 3 min ago, 06:35:12'."""
+    now = time.time() if now is None else now
+    age = max(0.0, now - mtime)
+    taken = datetime.fromtimestamp(mtime).strftime("%H:%M:%S")
+    if age < 60:
+        rel = f"{int(age)} sec ago"
+    elif age < 3600:
+        rel = f"{int(age // 60)} min ago"
+    elif age < 86400:
+        rel = f"{int(age // 3600)} hr ago"
+    else:
+        rel = f"{int(age // 86400)} day ago" if int(age // 86400) == 1 else f"{int(age // 86400)} days ago"
+        taken = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S")
+    return f"taken {rel}, {taken}"
 
 
 def cmd_screen(a) -> int:
@@ -132,7 +159,19 @@ def cmd_screen(a) -> int:
     else:
         latest = find_latest_screenshot()
         if latest:
-            print(f"using latest screenshot: {latest}", file=sys.stderr)
+            mtime = os.path.getmtime(latest)
+            age = time.time() - mtime
+            print(
+                f"using latest screenshot: {os.path.basename(latest)} "
+                f"({format_screenshot_age(mtime)})",
+                file=sys.stderr,
+            )
+            if age >= SCREENSHOT_STALE_AFTER:
+                print(
+                    "warning: this screenshot is older than 10 minutes; "
+                    "it may not be the screen you meant to send.",
+                    file=sys.stderr,
+                )
             with open(latest, "rb") as f:
                 png = finalize_png(f.read())
         else:
