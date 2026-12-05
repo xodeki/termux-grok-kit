@@ -95,14 +95,49 @@ def cmd_triage(a) -> int:
     return 0
 
 
+def find_latest_screenshot(dirs=None) -> str | None:
+    import os
+    search_dirs = dirs or [
+        "/sdcard/Pictures/Screenshots",
+        "/sdcard/DCIM/Screenshots",
+        os.path.expanduser("~/storage/pictures/Screenshots"),
+        os.path.expanduser("~/storage/dcim/Screenshots"),
+    ]
+    latest_path = None
+    latest_mtime = -1.0
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for name in os.listdir(d):
+                if name.lower().endswith(".png"):
+                    full = os.path.join(d, name)
+                    st = os.stat(full)
+                    if st.st_mtime > latest_mtime:
+                        latest_mtime = st.st_mtime
+                        latest_path = full
+        except OSError:
+            continue
+    return latest_path
+
+
 def cmd_screen(a) -> int:
     from .grok import GrokClient
     from .shizuku import finalize_png, screencap_png
     if a.image:
         with open(a.image, "rb") as f:
             png = finalize_png(f.read())
-    else:
+    elif getattr(a, "capture", False):
         png = screencap_png()
+    else:
+        latest = find_latest_screenshot()
+        if latest:
+            print(f"using latest screenshot: {latest}", file=sys.stderr)
+            with open(latest, "rb") as f:
+                png = finalize_png(f.read())
+        else:
+            print("no saved screenshot found; capturing live screen via Shizuku...", file=sys.stderr)
+            png = screencap_png()
     if a.save:
         with open(a.save, "wb") as f:
             f.write(png)
@@ -156,8 +191,9 @@ def main(argv=None) -> int:
     t.add_argument("--dry-run", action="store_true", help="show what would be sent; no API call")
     t.set_defaults(fn=cmd_triage)
 
-    s = sub.add_parser("screen", help="describe the current screen (or an image) with Grok vision")
-    s.add_argument("--image", help="use this PNG instead of capturing via Shizuku")
+    s = sub.add_parser("screen", help="describe the latest screenshot (or live screen) with Grok vision")
+    s.add_argument("--image", help="use a specific PNG file")
+    s.add_argument("--capture", action="store_true", help="capture live screen via Shizuku instead of latest screenshot")
     s.add_argument("--save", metavar="PATH", help="write the captured (or loaded) PNG to PATH")
     s.add_argument("--prompt", default="Describe what is on this Android screen and list the tappable controls.")
     s.add_argument("--yes", action="store_true", help="skip the privacy confirmation")
