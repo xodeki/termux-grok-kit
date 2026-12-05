@@ -63,6 +63,9 @@ set -a && . ./.env && set +a
 
 ```sh
 python -m termux_grok otp                            # wait, type into the focused field, vibrate
+python -m termux_grok otp --mode idle                # compare: IDLE only (Gmail pushes can lag)
+python -m termux_grok otp --mode poll                # compare: STATUS UIDNEXT every 0.5s
+python -m termux_grok otp --mailbox "[Gmail]/All Mail"
 python -m termux_grok otp --no-type --no-vibrate     # print only (no typing, no vibrate)
 python -m termux_grok otp --copy                     # also copy to the clipboard
 python -m termux_grok otp --show-source              # also print sender name/domain and subject
@@ -88,20 +91,22 @@ By default `otp` prints the code on stdout and a timing report on stderr (device
 
 ```
 started 05:55:04.135
-Waiting up to 300s for a one-time code on 1 account(s)...
+Waiting up to 300s for a one-time code on 1 account(s) [hybrid, INBOX]...
 150737
 received 05:55:12.345 (waited 8.21s)
-mail 05:55:07.000 → received in 5.35s
+mail 05:55:07 → gmail 05:55:11 (+4s delivery) → received 05:55:12.345 (+1.3s detect)
 printed in 0.01s
 typed in 0.45s
 total 8.37s
 ```
 
+The breakdown line is in the device-local timezone. `mail` is the message `Date` header (when the sender composed it, 1-second precision). `gmail` is IMAP `INTERNALDATE` (when the message arrived in the mailbox, also 1-second precision). `(+Ns delivery)` is sender MTA → Gmail; **the client cannot shorten that**. `(+Ns detect)` is mailbox arrival → this tool noticing the new UID (IDLE / poll / fetch). Times are converted from the header timezone to the device clock.
+
 `typed in …` is shown only when typing actually succeeded. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script.
 
-Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only. If the message has a parseable `Date` header, `mail ... → received in ...` is that header versus when this tool saw the message. The `Date` field only has one-second precision, and delay inside the provider (Gmail etc.) is outside this tool's control — so that number is not the same as IMAP detection latency.
+Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only.
 
-Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the server supports it (re-IDLE before 29 minutes, reconnect on drop), otherwise a 0.5 s NOOP/`UIDNEXT` poll like the earlier Termux helper. Only new UIDs are fetched (`BODY.PEEK` of headers + the first 16 KiB of text).
+Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second connection polls `STATUS UIDNEXT` every 0.5 s; whichever sees a new UID first wins. Gmail IDLE pushes are sometimes delayed by several seconds; the poll side usually catches that. Polling STATUS every 0.5 s on one extra connection is fine in practice (well under typical Gmail IMAP limits). `--mode idle` uses only IDLE (useful to measure Gmail's push lag). `--mode poll` uses only the 0.5 s STATUS loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional if you want to watch All Mail instead. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
 
 ### Tests
 
@@ -165,6 +170,9 @@ set -a && . ./.env && set +a
 
 ```sh
 python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
+python -m termux_grok otp --mode idle                # 比較用: IDLE のみ（Gmail の通知が遅れることがある）
+python -m termux_grok otp --mode poll                # 比較用: 0.5秒ごとの STATUS UIDNEXT
+python -m termux_grok otp --mailbox "[Gmail]/All Mail"
 python -m termux_grok otp --no-type --no-vibrate     # 表示のみ（入力も振動もしない）
 python -m termux_grok otp --copy                     # クリップボードにもコピー
 python -m termux_grok otp --show-source              # 送信者の表示名/ドメインと件名も出す
@@ -188,20 +196,22 @@ python -m termux_grok ntp
 
 ```
 started 05:55:04.135
-Waiting up to 300s for a one-time code on 1 account(s)...
+Waiting up to 300s for a one-time code on 1 account(s) [hybrid, INBOX]...
 150737
 received 05:55:12.345 (waited 8.21s)
-mail 05:55:07.000 → received in 5.35s
+mail 05:55:07 → gmail 05:55:11 (+4s delivery) → received 05:55:12.345 (+1.3s detect)
 printed in 0.01s
 typed in 0.45s
 total 8.37s
 ```
 
+内訳は端末のローカル時区です。`mail` はメールの `Date` ヘッダー（送信側が書いた時刻、秒精度）、`gmail` は IMAP の `INTERNALDATE`（メールボックスに届いた時刻、同じく秒精度）です。`(+Ns delivery)` は送信側MTAからGmailまでの配送遅延で、**クライアント側では短くできません**。`(+Ns detect)` はメールボックス到着から、このツールが新しいUIDに気づくまでの時間です。ヘッダーの時区は端末時計に変換します。
+
 `typed in …` は入力に実際に成功したときだけ出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。
 
-起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。`mail ... → received in ...` はメールの `Date` ヘッダーと、このツールがメッセージを見た時刻の差です。`Date` は秒単位までしかなく、Gmail などの配送遅れはこちらでは制御できないので、IMAPの検知速度そのものではありません。
+起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。
 
-検知はアカウントごとにIMAP接続を維持し、サーバーが対応していれば **IMAP IDLE**（29分以内に再IDLE、切断時は再接続）、非対応なら 0.5 秒間隔の NOOP/`UIDNEXT` ポーリングです。新しいUIDだけを取得します（ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
+検知の既定は **`--mode hybrid`** です。一方のIMAP接続は **IDLE** を維持し、もう一方が 0.5 秒ごとに `STATUS UIDNEXT` を見ます。先に新しいUIDを見た方が勝ちます。Gmail の IDLE 通知は数秒遅れることがあるので、ポーリング側が拾うことが多いです。0.5 秒間隔の STATUS を接続1本で行う程度なら、実用上 Gmail の IMAP 制限には余裕があります。`--mode idle` は IDLE のみ（Gmail のプッシュ遅延を測る用）、`--mode poll` は 0.5 秒ポーリングのみです。監視フォルダの既定は `INBOX` です（Gmail のタブ分類でも OTP は INBOX に届きます）。必要なら `--mailbox "[Gmail]/All Mail"` も使えます。新しいUIDだけを取得します（`INTERNALDATE` + ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
 
 ### Grok API の使い方
 

@@ -21,6 +21,11 @@ def format_local_time(ts: float) -> str:
     return dt.strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
 
 
+def format_hms(ts: float) -> str:
+    """Device-local clock as HH:MM:SS (1-second precision, for Date/INTERNALDATE)."""
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
 def mail_age_seconds(date_header: str, received_ts: float) -> float | None:
     """Seconds from the message Date header to received_ts, or None if unparseable."""
     if not (date_header or "").strip():
@@ -34,6 +39,18 @@ def mail_age_seconds(date_header: str, received_ts: float) -> float | None:
     return received_ts - dt.timestamp()
 
 
+def _mail_date_ts(date_header: str) -> float | None:
+    if not (date_header or "").strip():
+        return None
+    try:
+        dt = parsedate_to_datetime(date_header)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.timestamp()
+
+
 def format_timing_report(
     *,
     started_at: float,
@@ -43,17 +60,30 @@ def format_timing_report(
     type_s: float | None = None,
     printed_s: float | None = None,
     mail_date: str | None = None,
+    internaldate: float | None = None,
 ) -> list[str]:
     """Human-readable timing lines (no account addresses)."""
     lines = [
         f"received {format_local_time(received_at)} "
         f"(waited {received_at - started_at:.2f}s)",
     ]
-    delay = mail_age_seconds(mail_date or "", received_at)
-    if delay is not None:
-        lines.append(
-            f"mail {format_local_time(received_at - delay)} → received in {delay:.2f}s"
+    composed = _mail_date_ts(mail_date or "")
+    arrived = internaldate
+    parts: list[str] = []
+    if composed is not None:
+        parts.append(f"mail {format_hms(composed)}")
+    if arrived is not None:
+        bit = f"gmail {format_hms(arrived)}"
+        if composed is not None:
+            bit += f" ({arrived - composed:+.0f}s delivery)"
+        parts.append(bit)
+    if parts:
+        detect_from = arrived if arrived is not None else composed
+        parts.append(
+            f"received {format_local_time(received_at)} "
+            f"({received_at - detect_from:+.1f}s detect)"
         )
+        lines.append(" → ".join(parts))
     if printed_s is not None:
         lines.append(f"printed in {printed_s:.2f}s")
     if copy_s is not None:
@@ -64,38 +94,81 @@ def format_timing_report(
     return lines
 
 
-def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: threading.Lock) -> None:
+def _scan_new_uids(m, nxt: int, new: int, acct, result: dict, lock: threading.Lock) -> bool:
+    """Fetch UIDs (newest first). Return True if a code was stored and STOP set."""
+    for uid in range(new - 1, nxt - 1, -1):
+        msg = mail.fetch_message(m, uid)
+        if msg is None:
+            continue
+        code = mail.extract_code(mail.subject_of(msg), mail.body_text(msg))
+        if not code:
+            continue
+        with lock:
+            if not STOP.is_set():
+                result.update(
+                    code=code,
+                    account=acct.user,
+                    subject=mail.subject_of(msg),
+                    from_header=mail.from_header_of(msg),
+                    date=msg.get("Date") or "",
+                    internaldate=getattr(msg, "_internaldate_ts", None),
+                    received_at=time.time(),
+                )
+                STOP.set()
+        return True
+    return False
+
+
+def _watch(
+    acct: mail.Account,
+    timeout: float,
+    poll: float,
+    result: dict,
+    lock: threading.Lock,
+    mode: str,
+    mailbox: str,
+    opener,
+    fallback_to_poll: bool,
+) -> None:
     deadline = time.time() + timeout
     m = None
     nxt = 0
-    use_idle = None
+    use_idle = mode == "idle"
     try:
         while not STOP.is_set() and time.time() < deadline:
             try:
                 if m is None:
-                    m = mail.connect(acct)
-                    nxt = mail.uidnext(m)
-                    if use_idle is None:
+                    m = opener(acct, mailbox)
+                    nxt = mail.uidnext(m, mailbox)
+                    if use_idle:
                         use_idle = mail.supports_idle(m)
+                        if not use_idle:
+                            if not fallback_to_poll:
+                                return
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     break
                 if use_idle:
                     try:
-                        mail.idle_wait(
+                        changed = mail.idle_wait(
                             m,
                             timeout=min(remaining, mail.IDLE_SLICE),
                             should_stop=STOP.is_set,
                         )
                     except mail.IdleUnsupported:
+                        if not fallback_to_poll:
+                            return
                         use_idle = False
                         continue
+                    # Pure IDLE: only inspect UIDNEXT after an EXISTS-style push.
+                    # Delayed Gmail IDLE is why --mode hybrid also polls STATUS.
+                    if not changed:
+                        continue
                 else:
-                    # Short-interval NOOP + UIDNEXT poll (old otp_idle.py used 0.5s).
                     end_cycle = time.time() + min(60.0, remaining)
                     saw = False
                     while not STOP.is_set() and time.time() < end_cycle:
-                        new = mail.uidnext(m)
+                        new = mail.uidnext(m, mailbox)
                         if new > nxt:
                             saw = True
                             break
@@ -104,27 +177,11 @@ def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: 
                         break
                 if STOP.is_set():
                     break
-                new = mail.uidnext(m)
+                new = mail.uidnext(m, mailbox)
                 if new <= nxt:
                     continue
-                for uid in range(new - 1, nxt - 1, -1):  # newest first; never rescan older UIDs
-                    msg = mail.fetch_message(m, uid)
-                    if msg is None:
-                        continue
-                    code = mail.extract_code(mail.subject_of(msg), mail.body_text(msg))
-                    if code:
-                        with lock:
-                            if not STOP.is_set():
-                                result.update(
-                                    code=code,
-                                    account=acct.user,
-                                    subject=mail.subject_of(msg),
-                                    from_header=mail.from_header_of(msg),
-                                    date=msg.get("Date") or "",
-                                    received_at=time.time(),
-                                )
-                                STOP.set()
-                        return
+                if _scan_new_uids(m, nxt, new, acct, result, lock):
+                    return
                 nxt = new
             except Exception:
                 try:
@@ -142,16 +199,52 @@ def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: 
             pass
 
 
-def wait_for_code(accounts: list[mail.Account], timeout: float = 300.0, poll: float = 0.5) -> dict | None:
+def wait_for_code(
+    accounts: list[mail.Account],
+    timeout: float = 300.0,
+    poll: float = 0.5,
+    mode: str = "hybrid",
+    mailbox: str = "INBOX",
+    opener=None,
+) -> dict | None:
     """Watch all accounts in parallel; return a result dict or None on timeout.
 
-    On success the dict has: code, account, subject, date, received_at.
+    mode: "hybrid" (IDLE + a second connection polling STATUS every 0.5s;
+    first to see a new UID wins), "idle", or "poll".
+    opener(acct, mailbox) may be injected in tests; default is mail.connect.
     """
     STOP.clear()
     result: dict = {}
     lock = threading.Lock()
-    threads = [threading.Thread(target=_watch, args=(a, timeout, poll, result, lock), daemon=True)
-               for a in accounts]
+    mode = (mode or "hybrid").lower()
+    if mode not in ("hybrid", "idle", "poll"):
+        mode = "hybrid"
+    mailbox = (mailbox or "INBOX").strip() or "INBOX"
+
+    def _open(acct, box):
+        if opener is not None:
+            return opener(acct, box)
+        return mail.connect(acct, mailbox=box)
+
+    threads: list[threading.Thread] = []
+    for a in accounts:
+        if mode == "hybrid":
+            threads.append(threading.Thread(
+                target=_watch,
+                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False),
+                daemon=True,
+            ))
+            threads.append(threading.Thread(
+                target=_watch,
+                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False),
+                daemon=True,
+            ))
+        else:
+            threads.append(threading.Thread(
+                target=_watch,
+                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle"),
+                daemon=True,
+            ))
     for t in threads:
         t.start()
     for t in threads:

@@ -33,10 +33,13 @@ class MockIMAPServer:
         self._sock = socket.socket()
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
-        self._sock.listen(1)
+        self._sock.listen(8)
         self.port = self._sock.getsockname()[1]
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._stop = threading.Event()
+        self.lock = threading.Lock()
+        self.internaldate = "06-Dec-2026 06:03:47 +0900"
+        self.status_calls = 0
 
     def start(self):
         self._thread.start()
@@ -53,12 +56,27 @@ class MockIMAPServer:
         except OSError:
             pass
 
+    def silent_add(self):
+        """A new message is in the mailbox, but no untagged EXISTS is pushed (IDLE stays asleep)."""
+        with self.lock:
+            self.exists += 1
+            self.uidnext += 1
+
     def _run(self):
         try:
-            self._sock.settimeout(5)
-            conn, _ = self._sock.accept()
+            self._sock.settimeout(0.2)
         except OSError:
             return
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
+
+    def _serve_conn(self, conn: socket.socket):
         try:
             self._handle(conn)
         finally:
@@ -129,7 +147,10 @@ class MockIMAPServer:
             elif verb == "NOOP":
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "STATUS":
-                send(f"* STATUS INBOX (UIDNEXT {self.uidnext})\r\n".encode())
+                with self.lock:
+                    nxt = self.uidnext
+                    self.status_calls += 1
+                send(f"* STATUS INBOX (UIDNEXT {nxt})\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "IDLE":
                 if not self.idle_cap:
@@ -138,10 +159,12 @@ class MockIMAPServer:
                 send(b"+ idling\r\n")
                 while not self._stop.is_set():
                     if self.inject.is_set():
-                        self.exists += 1
-                        self.uidnext += 1
-                        send(f"* {self.exists} EXISTS\r\n".encode())
-                        self.inject.clear()
+                        with self.lock:
+                            self.exists += 1
+                            self.uidnext += 1
+                            exists = self.exists
+                            self.inject.clear()
+                        send(f"* {exists} EXISTS\r\n".encode())
                     line2 = recv_line()
                     if line2 is None:
                         continue
@@ -156,9 +179,12 @@ class MockIMAPServer:
                 uid_s = rest2.split()[0]
                 uid = int(uid_s)
                 self.fetches.append(uid)
+                with self.lock:
+                    exists = self.exists or 1
+                    idate = f'INTERNALDATE "{self.internaldate}" '
                 if self.text_first:
                     payload = (
-                        f"* {self.exists or 1} FETCH (UID {uid} BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
+                        f"* {exists} FETCH (UID {uid} {idate}BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
                         + TEXT
                         + f" BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
                         + HEADER
@@ -167,7 +193,7 @@ class MockIMAPServer:
                     )
                 else:
                     payload = (
-                        f"* {self.exists or 1} FETCH (UID {uid} BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
+                        f"* {exists} FETCH (UID {uid} {idate}BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
                         + HEADER
                         + f" BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
                         + TEXT
@@ -248,6 +274,7 @@ class FetchHelpers(unittest.TestCase):
         self.assertEqual(mail.subject_of(msg), "認証コード")
 
     def test_fetch_spec_is_limited_peek(self):
+        self.assertIn("INTERNALDATE", mail.FETCH_SPEC)
         self.assertIn("BODY.PEEK[HEADER]", mail.FETCH_SPEC)
         self.assertIn("BODY.PEEK[TEXT]<0.16384>", mail.FETCH_SPEC)
         self.assertNotIn("BODY.PEEK[]", mail.FETCH_SPEC.replace("BODY.PEEK[HEADER]", "").replace("BODY.PEEK[TEXT]<0.16384>", ""))
@@ -392,6 +419,83 @@ class IdleAndFetch(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertEqual(mail.subject_of(msg), "Your code 123456")
         self.assertEqual(mail.extract_code(mail.subject_of(msg), mail.body_text(msg)), "123456")
+
+    def test_fetch_message_reads_internaldate(self):
+        srv = self._serve()
+        srv.exists = 1
+        srv.uidnext = 2
+        srv.internaldate = "06-Dec-2026 07:01:15 +0900"
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        m = _connect(srv.port)
+        self.addCleanup(lambda: m.logout())
+        msg = mail.fetch_message(m, 1)
+        self.assertIsNotNone(msg)
+        ts = getattr(msg, "_internaldate_ts", None)
+        self.assertIsNotNone(ts)
+        from datetime import datetime, timezone, timedelta
+        local = datetime.fromtimestamp(ts)
+        self.assertEqual(local.strftime("%H:%M:%S"), "07:01:15")
+        # Date header is still 06:03:47 +0900 in HEADER fixture
+        self.assertIn("06:03:47", msg.get("Date", ""))
+
+    def test_hybrid_poll_detects_when_idle_is_silent(self):
+        from termux_grok import otp
+        srv = self._serve()
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+
+        def opener(acct, mailbox):
+            return _connect(srv.port)
+
+        def add_soon():
+            time.sleep(0.2)
+            srv.silent_add()
+
+        threading.Thread(target=add_soon, daemon=True).start()
+        t0 = time.time()
+        res = otp.wait_for_code(
+            [mail.Account("user", "pass", "127.0.0.1")],
+            timeout=5.0,
+            poll=0.15,
+            mode="hybrid",
+            opener=opener,
+        )
+        elapsed = time.time() - t0
+        self.assertIsNotNone(res)
+        self.assertEqual(res["code"], "123456")
+        self.assertIsNotNone(res.get("internaldate"))
+        self.assertLess(elapsed, 2.0, f"hybrid should notice via STATUS, took {elapsed:.2f}s")
+        self.assertGreaterEqual(srv.status_calls, 1)
+        # IDLE was not pushed an EXISTS; poll won.
+        self.assertFalse(srv.inject.is_set())
+
+    def test_idle_mode_waits_without_exists(self):
+        from termux_grok import otp
+        srv = self._serve()
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+
+        def opener(acct, mailbox):
+            return _connect(srv.port)
+
+        def add_soon():
+            time.sleep(0.15)
+            srv.silent_add()  # no EXISTS; pure IDLE should not see it quickly
+
+        threading.Thread(target=add_soon, daemon=True).start()
+        t0 = time.time()
+        res = otp.wait_for_code(
+            [mail.Account("user", "pass", "127.0.0.1")],
+            timeout=0.8,
+            poll=0.15,
+            mode="idle",
+            opener=opener,
+        )
+        elapsed = time.time() - t0
+        # Without EXISTS, IDLE should time out (the point of comparing --mode idle).
+        self.assertIsNone(res)
+        self.assertGreaterEqual(elapsed, 0.6)
 
     def test_warmup_missing_binary_is_silent(self):
         # Must not raise if termux-battery-status is absent (this Linux box).

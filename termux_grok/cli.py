@@ -82,9 +82,17 @@ def cmd_otp(a) -> int:
         rish_thread.start()
     if not a.quiet:
         print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
-        print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...",
-              file=sys.stderr)
-    res = otp.wait_for_code(accounts, timeout=a.timeout)
+        print(
+            f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} "
+            f"account(s) [{getattr(a, 'mode', 'hybrid')}, {getattr(a, 'mailbox', 'INBOX')}]...",
+            file=sys.stderr,
+        )
+    res = otp.wait_for_code(
+        accounts,
+        timeout=a.timeout,
+        mode=getattr(a, "mode", "hybrid"),
+        mailbox=getattr(a, "mailbox", "INBOX"),
+    )
     if not res:
         if rish_thread is not None:
             rish_thread.join(timeout=2)
@@ -123,6 +131,7 @@ def cmd_otp(a) -> int:
             printed_s=printed_s,
             type_s=type_s,
             mail_date=res.get("date") or "",
+            internaldate=res.get("internaldate"),
         ):
             print(line, file=sys.stderr)
         if getattr(a, "show_source", False):
@@ -305,6 +314,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--show-source",
         action="store_true",
         help="print sender display name/domain and subject (never your mailbox address)",
+    )
+    o.add_argument(
+        "--mode",
+        choices=("hybrid", "idle", "poll"),
+        default="hybrid",
+        help="IMAP watch mode: hybrid (IDLE + 0.5s STATUS poll, default), idle, or poll",
+    )
+    o.add_argument(
+        "--mailbox",
+        default="INBOX",
+        help="IMAP mailbox to watch (default INBOX; Gmail category tabs still land in INBOX)",
     )
     o.set_defaults(fn=cmd_otp)
 

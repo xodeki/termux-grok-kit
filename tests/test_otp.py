@@ -2,7 +2,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from termux_grok.mail import extract_code
-from termux_grok.otp import format_local_time, format_timing_report, mail_age_seconds
+from termux_grok.otp import format_hms, format_local_time, format_timing_report, mail_age_seconds
+from termux_grok.mail import parse_internaldate
 from termux_grok.triage import clean_body, mask_digits, build_prompt
 
 
@@ -30,21 +31,57 @@ class Timing(unittest.TestCase):
         started = datetime(2026, 12, 6, 5, 55, 4, 135000).timestamp()
         received = datetime(2026, 12, 6, 5, 55, 12, 345000).timestamp()
         finished = datetime(2026, 12, 6, 5, 55, 12, 465000).timestamp()
+        arrived = datetime(2026, 12, 6, 5, 55, 11, tzinfo=timezone(timedelta(hours=9))).timestamp()
         lines = format_timing_report(
             started_at=started,
             received_at=received,
             finished_at=finished,
             copy_s=0.12,
             mail_date="Sun, 06 Dec 2026 05:55:07 +0900",
+            internaldate=arrived,
         )
         self.assertEqual(lines[0], "received 05:55:12.345 (waited 8.21s)")
-        self.assertTrue(lines[1].startswith("mail "))
-        self.assertIn("→ received in ", lines[1])
+        self.assertEqual(
+            lines[1],
+            "mail 05:55:07 → gmail 05:55:11 (+4s delivery) → received 05:55:12.345 (+1.3s detect)",
+        )
         self.assertEqual(lines[2], "copied in 0.12s")
         self.assertEqual(lines[3], "total 8.33s")
         joined = "\n".join(lines)
         self.assertNotIn("@", joined)
-        self.assertNotIn("gmail", joined.lower())
+        self.assertNotIn("gmail.com", joined.lower())
+
+    def test_timing_breakdown_matches_example_shape(self):
+        tz = timezone(timedelta(hours=9))
+        composed = datetime(2026, 12, 6, 7, 1, 2, tzinfo=tz)
+        arrived = datetime(2026, 12, 6, 7, 1, 15, tzinfo=tz)
+        received = datetime(2026, 12, 6, 7, 1, 16, 200000, tzinfo=tz)
+        lines = format_timing_report(
+            started_at=composed.timestamp(),
+            received_at=received.timestamp(),
+            finished_at=received.timestamp() + 0.5,
+            mail_date="Sun, 06 Dec 2026 07:01:02 +0900",
+            internaldate=arrived.timestamp(),
+        )
+        self.assertEqual(
+            lines[1],
+            "mail 07:01:02 → gmail 07:01:15 (+13s delivery) → received 07:01:16.200 (+1.2s detect)",
+        )
+        self.assertNotIn("@", "\n".join(lines))
+
+    def test_internaldate_utc_converted_to_local(self):
+        # 22:01:15 +0000 is 07:01:15 the next day in Asia/Tokyo (the device zone).
+        ts = parse_internaldate('INTERNALDATE "06-Dec-2026 22:01:15 +0000"')
+        self.assertIsNotNone(ts)
+        self.assertEqual(format_hms(ts), "07:01:15")
+        self.assertEqual(
+            datetime.fromtimestamp(ts).strftime("%Y-%m-%d"),
+            "2026-12-07",
+        )
+
+    def test_parse_internaldate_space_padded_day(self):
+        ts = parse_internaldate(b'INTERNALDATE " 6-Dec-2026 07:01:15 +0900"')
+        self.assertEqual(format_hms(ts), "07:01:15")
 
     def test_timing_report_typed_only(self):
         started = 1000.0

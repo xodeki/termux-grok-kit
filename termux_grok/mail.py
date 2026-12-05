@@ -73,17 +73,38 @@ def load_accounts(accounts_file: str | None) -> list[Account]:
     return accts
 
 
-def connect(acct: Account) -> imaplib.IMAP4:
+def quote_mailbox(name: str) -> str:
+    """Quote an IMAP mailbox name if needed. INBOX stays unquoted."""
+    name = (name or "INBOX").strip() or "INBOX"
+    if name.upper() == "INBOX":
+        return "INBOX"
+    if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def connect(acct: Account, mailbox: str = "INBOX") -> imaplib.IMAP4:
     m = imaplib.IMAP4_SSL(acct.host)
     m.login(acct.user, acct.password)
-    m.select("INBOX", readonly=True)
+    box = (mailbox or "INBOX").strip() or "INBOX"
+    typ, _ = m.select(quote_mailbox(box), readonly=True)
+    if typ != "OK":
+        raise RuntimeError(f"could not select mailbox {box!r}")
+    setattr(m, "_mailbox", box)
     return m
 
 
-def uidnext(m: imaplib.IMAP4) -> int:
-    m.noop()
-    _, d = m.status("INBOX", "(UIDNEXT)")
-    return int(re.search(rb"UIDNEXT (\d+)", d[0]).group(1))
+def uidnext(m: imaplib.IMAP4, mailbox: str | None = None) -> int:
+    """Return UIDNEXT via STATUS (no NOOP). Status every 0.5s is fine in practice."""
+    box = mailbox or getattr(m, "_mailbox", None) or "INBOX"
+    typ, d = m.status(quote_mailbox(box), "(UIDNEXT)")
+    if typ != "OK" or not d or d[0] is None:
+        raise RuntimeError("UIDNEXT status failed")
+    blob = d[0] if isinstance(d[0], (bytes, bytearray)) else str(d[0]).encode()
+    match = re.search(rb"UIDNEXT (\d+)", blob)
+    if not match:
+        raise RuntimeError(f"UIDNEXT not found in {blob!r}")
+    return int(match.group(1))
 
 
 def _decode_header_value(value: str) -> str:
@@ -192,7 +213,7 @@ def extract_code(subject: str, body: str) -> str | None:
 
 
 # Peek headers + the first 16 KiB of text only (no attachments). PEEK does not mark as read.
-FETCH_SPEC = "(BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.16384>)"
+FETCH_SPEC = "(INTERNALDATE BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.16384>)"
 FETCH_TEXT_LIMIT = 16384
 IDLE_SLICE = 28 * 60  # re-IDLE before the common 29–30 min server cutoff
 
@@ -285,6 +306,32 @@ def message_from_header_and_text(header: bytes, text: bytes = b"") -> Message:
     return msg
 
 
+def parse_internaldate(value: str | bytes | None) -> float | None:
+    """Parse IMAP INTERNALDATE to a POSIX timestamp (device-local wall clock via fromtimestamp)."""
+    if not value:
+        return None
+    raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode("ascii", "replace")
+    if b"INTERNALDATE" not in raw.upper():
+        raw = b'INTERNALDATE "' + raw.strip().strip(b'"') + b'"'
+    tt = imaplib.Internaldate2tuple(raw)
+    if tt is None:
+        return None
+    return time.mktime(tt)
+
+
+def internaldate_from_fetch(data) -> float | None:
+    """Extract INTERNALDATE from an imaplib FETCH response list."""
+    for item in data or []:
+        parts = item if isinstance(item, tuple) else (item,)
+        for part in parts:
+            if not isinstance(part, (bytes, bytearray)):
+                continue
+            ts = parse_internaldate(part)
+            if ts is not None:
+                return ts
+    return None
+
+
 def fetch_message(m: imaplib.IMAP4, uid: int) -> Message | None:
     typ, data = m.uid("FETCH", str(uid), FETCH_SPEC)
     if typ != "OK":
@@ -292,7 +339,9 @@ def fetch_message(m: imaplib.IMAP4, uid: int) -> Message | None:
     header, text = header_and_text_from_fetch(data)
     if not header and not text:
         return None
-    return message_from_header_and_text(header, text)
+    msg = message_from_header_and_text(header, text)
+    setattr(msg, "_internaldate_ts", internaldate_from_fetch(data))
+    return msg
 
 
 def supports_idle(m: imaplib.IMAP4) -> bool:

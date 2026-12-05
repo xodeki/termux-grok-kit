@@ -33,6 +33,14 @@ class OtpFlagDefaults(unittest.TestCase):
         self.assertTrue(parse("--copy").copy)
         self.assertFalse(parse("--no-copy").copy)
 
+    def test_mode_and_mailbox_defaults(self):
+        a = parse()
+        self.assertEqual(a.mode, "hybrid")
+        self.assertEqual(a.mailbox, "INBOX")
+        a = parse("--mode", "idle", "--mailbox", "[Gmail]/All Mail")
+        self.assertEqual(a.mode, "idle")
+        self.assertEqual(a.mailbox, "[Gmail]/All Mail")
+
     def test_explicit_type_and_vibrate_stay_on(self):
         a = parse("--type", "--vibrate")
         self.assertTrue(a.type)
