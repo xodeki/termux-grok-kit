@@ -79,19 +79,31 @@ def cmd_triage(a) -> int:
 
 def cmd_screen(a) -> int:
     from .grok import GrokClient
+    from .shizuku import finalize_png, screencap_png
     if a.image:
         with open(a.image, "rb") as f:
-            png = f.read()
+            png = finalize_png(f.read())
     else:
-        from .shizuku import screencap_png
         png = screencap_png()
+    if a.save:
+        with open(a.save, "wb") as f:
+            f.write(png)
+        print(f"saved {a.save} ({len(png)} bytes)", file=sys.stderr)
     if not a.yes:
         ans = input("This sends a screenshot to api.x.ai. Screens can show private data. Continue? [y/N] ")
         if ans.strip().lower() != "y":
             return 1
-    client = GrokClient()
-    print(client.ask(a.prompt, images=[png], max_output_tokens=800,
-                     instructions="You are an Android accessibility helper. Be concise."))
+    try:
+        client = GrokClient()
+        print(client.ask(a.prompt, images=[png], max_output_tokens=800,
+                         instructions="You are an Android accessibility helper. Be concise."))
+    except Exception as e:
+        if "invalid_image" in str(e):
+            raise RuntimeError(
+                str(e) + "\nThe API rejected the image. Capture with "
+                "--save shot.png and inspect the file, or pass a known-good PNG with --image."
+            ) from e
+        raise
     return 0
 
 
@@ -128,6 +140,7 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("screen", help="describe the current screen (or an image) with Grok vision")
     s.add_argument("--image", help="use this PNG instead of capturing via Shizuku")
+    s.add_argument("--save", metavar="PATH", help="write the captured (or loaded) PNG to PATH")
     s.add_argument("--prompt", default="Describe what is on this Android screen and list the tappable controls.")
     s.add_argument("--yes", action="store_true", help="skip the privacy confirmation")
     s.set_defaults(fn=cmd_screen)

@@ -68,6 +68,7 @@ python -m termux_grok otp --quiet                    # print only the code (for 
 python -m termux_grok triage --dry-run               # see what would be sent to Grok
 python -m termux_grok triage --limit 10 --lang English
 python -m termux_grok screen --prompt "What is on this screen?"
+python -m termux_grok screen --save shot.png --prompt "What is on this screen?"
 python -m termux_grok screen --image shot.png --yes
 python -m termux_grok ntp
 ```
@@ -94,8 +95,20 @@ With `--type` the middle action line is `typed in 0.45s` instead of (or as well 
 python -m unittest discover -s tests -v
 ```
 
-The tests cover code extraction, OTP timing-report formatting, digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests cover code extraction, OTP timing-report formatting, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
+
+### Troubleshooting `screen`
+
+A binary PNG piped through `rish` stdout can be corrupted (a PTY may turn LF into CRLF), and the API then answers `invalid_image`. This tool instead writes the PNG to `/data/local/tmp/`, transfers it as **base64 text**, validates the PNG signature (`\x89PNG\r\n\x1a\n`) and `IEND` chunk, and **always deletes** the temp file. Termux cannot usually read `/data/local/tmp` (different uid from the shell user). If `base64` is missing on the device, it falls back to `/sdcard/Download/` — run `termux-setup-storage` once so Termux can read that folder. That temp file is deleted too.
+
+If you still see `invalid_image` or a “not a valid PNG” error:
+
+```sh
+python -m termux_grok screen --save shot.png --prompt "What is on this screen?"
+# inspect shot.png on the device, then retry with the saved file:
+python -m termux_grok screen --image shot.png --yes --prompt "What is on this screen?"
+```
 
 ## Security / privacy notes
 
@@ -143,6 +156,7 @@ python -m termux_grok otp --quiet           # コードだけ標準出力へ（�
 python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
 python -m termux_grok triage --limit 10
 python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"
+python -m termux_grok screen --save shot.png --prompt "この画面の操作できる部分を教えて"
 python -m termux_grok ntp
 ```
 
@@ -163,6 +177,18 @@ total 8.33s
 ### Grok API の使い方
 
 `termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`otp` は一切APIに接続しません。
+
+### `screen` が `invalid_image` になるとき
+
+`rish` の標準出力にPNGバイナリを流すと、PTYが LF を CRLF に変えて画像が壊れ、APIが `invalid_image` を返すことがあります。このツールは `/data/local/tmp/` に一時保存し、**base64 のテキスト**として受け取り、PNG署名と `IEND` を確認してから、一時ファイルを**必ず削除**します。Termux のアプリUIDでは `/data/local/tmp` を直接読めないことが多いです。端末に `base64` が無い場合は `/sdcard/Download/` にフォールバックします（先に `termux-setup-storage` を一度実行してください）。こちらも削除します。
+
+まだ失敗する場合:
+
+```sh
+python -m termux_grok screen --save shot.png --prompt "この画面の操作できる部分を教えて"
+# shot.png を確認してから
+python -m termux_grok screen --image shot.png --yes --prompt "この画面の操作できる部分を教えて"
+```
 
 ### 注意
 
