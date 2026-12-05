@@ -5,12 +5,16 @@
 first (see README). Everything here degrades gracefully if rish is missing.
 
 Screenshots are never read as raw binary from rish stdout (a PTY can turn LF
-into CRLF and corrupt the PNG). They are written to a temp file, transferred
-as base64 text, then deleted.
+into CRLF, or truncate a multi-MB stream). Preferred path: rish writes a PNG
+under /sdcard/Download and Termux reads the file directly. If that folder is
+not readable, the file is written to /data/local/tmp and pulled as chunked
+base64 (one modest chunk per rish call). Temp files are always deleted.
 """
 from __future__ import annotations
 
 import base64
+import errno
+import os
 import re
 import shutil
 import subprocess
@@ -25,15 +29,38 @@ NO_BASE64 = "__NO_BASE64__"
 
 REMOTE_TMP = "/data/local/tmp/termux_grok_screen.png"
 SDCARD_TMP = "/sdcard/Download/termux_grok_screen.png"
+SDCARD_DIRS = ("/sdcard/Download", "/storage/emulated/0/Download")
+# Raw PNG bytes per rish call when falling back to base64 (keeps PTY output small).
+B64_CHUNK = 256 * 1024
+STORAGE_HINT = (
+    "run termux-setup-storage once so Termux can read /sdcard/Download, then retry"
+)
 
 _CAPTURE_SCRIPT = (
     "f={path}; "
     'screencap -p "$f"; st=$?; '
     'if [ "$st" -eq 0 ] && [ -s "$f" ]; then '
     "if command -v base64 >/dev/null 2>&1; then base64 \"$f\"; "
-    f"else echo {NO_BASE64}; fi; "
+    "else echo {marker}; fi; "
     "fi; "
     'rm -f "$f"; '
+    "exit $st"
+)
+
+_SDCARD_WRITE_SCRIPT = (
+    "f={path}; "
+    'screencap -p "$f"; st=$?; '
+    'if [ "$st" -ne 0 ] || [ ! -s "$f" ]; then exit ${{st:-1}}; fi; exit 0'
+)
+
+# Leave the PNG in place and print its size so Python can pull it in chunks.
+_SIZE_SCRIPT = (
+    "f={path}; "
+    'screencap -p "$f"; st=$?; '
+    'if [ "$st" -eq 0 ] && [ -s "$f" ]; then '
+    "if command -v base64 >/dev/null 2>&1; then wc -c < \"$f\"; "
+    "else echo {marker}; rm -f \"$f\"; fi; "
+    'else rm -f "$f"; fi; '
     "exit $st"
 )
 
@@ -160,11 +187,22 @@ def finalize_png(data: bytes) -> bytes:
         "Try: python -m termux_grok screen --save shot.png --prompt '...' "
         "and inspect shot.png, or pass a file with --image."
     )
-
-
 def capture_script(path: str = REMOTE_TMP) -> str:
-    """Shell snippet run under rish: screencap → base64 → always rm the temp file."""
-    return _CAPTURE_SCRIPT.format(path=path)
+    """One-shot screencap → base64 → rm (kept for tests / reference)."""
+    return _CAPTURE_SCRIPT.format(path=path, marker=NO_BASE64)
+
+
+def size_script(path: str = REMOTE_TMP) -> str:
+    """screencap to path, print byte size, leave the file for chunked reads."""
+    return _SIZE_SCRIPT.format(path=path, marker=NO_BASE64)
+
+
+def chunk_script(path: str, skip: int, bs: int = B64_CHUNK) -> str:
+    return f'dd if="{path}" bs={bs} skip={skip} count=1 2>/dev/null | base64'
+
+
+def sdcard_write_script(path: str = SDCARD_TMP) -> str:
+    return _SDCARD_WRITE_SCRIPT.format(path=path)
 
 
 def rish_output(script: str, timeout: float = 30.0) -> str:
@@ -194,17 +232,45 @@ def _local_paths(remote: str) -> list[str]:
     return paths
 
 
+def termux_can_use_sdcard() -> bool:
+    """True when Termux can read/write the public Download folder."""
+    for d in SDCARD_DIRS:
+        try:
+            if os.path.isdir(d) and os.access(d, os.R_OK | os.W_OK):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def is_permission_error(exc: BaseException) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM):
+        return True
+    msg = str(exc).lower()
+    return "permission denied" in msg or "eacces" in msg
+
+
+def storage_error(exc: BaseException, path: str = SDCARD_TMP) -> RuntimeError:
+    return RuntimeError(
+        f"Could not read {path} ({exc}). Permission denied — {STORAGE_HINT}."
+    )
+
+
 def read_local_copy(path: str) -> bytes:
     last_err: Exception | None = None
-    for p in _local_paths(path):
+    for pth in _local_paths(path):
         try:
-            with open(p, "rb") as f:
+            with open(pth, "rb") as f:
                 return f.read()
         except OSError as e:
             last_err = e
+    if last_err is not None and is_permission_error(last_err):
+        raise storage_error(last_err, path)
     raise RuntimeError(
         f"Could not read {path} ({last_err}). "
-        "If this is the /sdcard fallback, run termux-setup-storage once and retry."
+        f"If this is the /sdcard path, {STORAGE_HINT}."
     )
 
 
@@ -215,40 +281,99 @@ def _cleanup(run, path: str, timeout: float) -> None:
         pass
 
 
+def _as_text(out) -> str:
+    return out if isinstance(out, str) else out.decode("utf-8", "replace")
+
+
+def _parse_size(text: str) -> int:
+    m = re.search(r"(\d+)", text)
+    if not m:
+        raise ValueError("could not parse screenshot size from rish output")
+    return int(m.group(1))
+
+
+def _png_decode_failed(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(
+        s in msg
+        for s in ("iend", "signature", "valid png", "base64", "incomplete", "no base64", "screenshot size")
+    )
+
+
+def _screencap_from_sdcard(run, read_file, timeout: float) -> bytes:
+    try:
+        run(sdcard_write_script(), timeout)
+        try:
+            data = read_file(SDCARD_TMP)
+        except Exception as e:
+            if is_permission_error(e):
+                raise storage_error(e) from e
+            if isinstance(e, RuntimeError) and "termux-setup-storage" in str(e):
+                raise
+            raise
+        return finalize_png(data)
+    finally:
+        _cleanup(run, SDCARD_TMP, timeout)
+
+
+def _screencap_via_chunked_base64(run, timeout: float) -> bytes | None:
+    """Pull /data/local/tmp PNG as several small base64 rish calls. None if no base64."""
+    out = run(size_script(REMOTE_TMP), timeout)
+    text = _as_text(out)
+    if NO_BASE64 in text:
+        return None
+    size = _parse_size(text)
+    if size <= 0:
+        raise ValueError("screenshot file was empty")
+    nchunks = max(1, (size + B64_CHUNK - 1) // B64_CHUNK)
+    parts: list[str] = []
+    for i in range(nchunks):
+        parts.append(_as_text(run(chunk_script(REMOTE_TMP, i), timeout)))
+    return finalize_png(decode_base64_payload("".join(parts)))
+
+
 def screencap_png(
     timeout: float = 30.0,
     *,
     run=None,
     read_file=None,
+    sdcard_usable=None,
 ) -> bytes:
     """Capture the screen as PNG bytes via rish (needs Shizuku).
 
-    Writes the PNG to /data/local/tmp, prints base64 on stdout, then deletes
-    the temp file. Termux cannot always read that path (different uid), so the
-    file is transferred as text. If `base64` is missing, falls back to
-    /sdcard/Download (requires termux-setup-storage) and still deletes it.
+    Preferred route: write the PNG to /sdcard/Download and read it as a file
+    (no PTY, no size cap). If Termux cannot use that folder, write to
+    /data/local/tmp and transfer chunked base64. If that payload is truncated
+    or invalid, fall back to the sdcard route and mention termux-setup-storage
+    on a permission error. Temp files are always deleted.
     """
     run = run or rish_output
     read_file = read_file or read_local_copy
+    if sdcard_usable is None:
+        sdcard_usable = termux_can_use_sdcard
+    prefer = sdcard_usable() if callable(sdcard_usable) else bool(sdcard_usable)
+
     try:
-        out = run(capture_script(REMOTE_TMP), timeout)
-        text = out if isinstance(out, str) else out.decode("utf-8", "replace")
-        if NO_BASE64 in text:
-            write_script = (
-                f'f={SDCARD_TMP}; screencap -p "$f"; st=$?; '
-                'if [ "$st" -ne 0 ] || [ ! -s "$f" ]; then exit ${st:-1}; fi; exit 0'
-            )
-            try:
-                run(write_script, timeout)
-                return finalize_png(read_file(SDCARD_TMP))
-            finally:
-                _cleanup(run, SDCARD_TMP, timeout)
+        if prefer:
+            return _screencap_from_sdcard(run, read_file, timeout)
+
         try:
-            return finalize_png(decode_base64_payload(text))
-        except ValueError as e:
-            raise RuntimeError(
-                f"Captured screenshot is not a valid PNG ({e}). "
-                "Try --save shot.png or --image FILE."
-            ) from e
+            got = _screencap_via_chunked_base64(run, timeout)
+        except (ValueError, RuntimeError) as e:
+            if not _png_decode_failed(e):
+                raise
+            # Truncated / invalid PTY transfer: try sdcard next.
+            try:
+                return _screencap_from_sdcard(run, read_file, timeout)
+            except Exception as e2:
+                if is_permission_error(e2) or "termux-setup-storage" in str(e2):
+                    raise
+                raise RuntimeError(
+                    f"{e}  Also failed to read {SDCARD_TMP} ({e2}). {STORAGE_HINT}."
+                ) from e2
+        if got is None:
+            # no base64 binary on the device
+            return _screencap_from_sdcard(run, read_file, timeout)
+        return got
     finally:
         _cleanup(run, REMOTE_TMP, timeout)

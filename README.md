@@ -103,9 +103,9 @@ They do **not** call the live xAI API, a real mailbox or `rish`; those paths wer
 
 ### Troubleshooting `screen`
 
-A binary PNG piped through `rish` stdout can be corrupted (a PTY may turn LF into CRLF), and the API then answers `invalid_image`. This tool instead writes the PNG to `/data/local/tmp/`, transfers it as **base64 text**, validates the PNG signature (`\x89PNG\r\n\x1a\n`) and `IEND` chunk, and **always deletes** the temp file. Termux cannot usually read `/data/local/tmp` (different uid from the shell user). If `base64` is missing on the device, it falls back to `/sdcard/Download/` — run `termux-setup-storage` once so Termux can read that folder. That temp file is deleted too.
+A binary PNG piped through `rish` stdout can be corrupted (LF→CRLF) or **truncated** (a multi-MB base64 dump often loses the `IEND` chunk). When Termux can use `/sdcard/Download`, this tool has `rish` write the PNG there and reads the file directly — no PTY, no size cap. If that folder is not readable, it writes to `/data/local/tmp/` (Termux usually cannot open that path) and pulls the file as **chunked** base64 (one modest chunk per `rish` call). A truncated or invalid base64 payload falls back to the `/sdcard` route. Temp files are always deleted. Run `termux-setup-storage` once so the preferred path works; a permission error will remind you.
 
-If you still see `invalid_image` or a “not a valid PNG” error:
+If you still see `invalid_image`, `incomplete PNG`, or a permission error:
 
 ```sh
 python -m termux_grok screen --save shot.png --prompt "What is on this screen?"
@@ -186,9 +186,9 @@ total 8.37s
 
 ### `screen` が `invalid_image` になるとき
 
-`rish` の標準出力にPNGバイナリを流すと、PTYが LF を CRLF に変えて画像が壊れ、APIが `invalid_image` を返すことがあります。このツールは `/data/local/tmp/` に一時保存し、**base64 のテキスト**として受け取り、PNG署名と `IEND` を確認してから、一時ファイルを**必ず削除**します。Termux のアプリUIDでは `/data/local/tmp` を直接読めないことが多いです。端末に `base64` が無い場合は `/sdcard/Download/` にフォールバックします（先に `termux-setup-storage` を一度実行してください）。こちらも削除します。
+`rish` の標準出力にPNGを流すと、PTYが LF を CRLF に変えたり、数MBの base64 を途中で切って `IEND` が欠けたりします。Termux から `/sdcard/Download` が使えるときは、そこにPNGを書いてファイルとして読みます（PTYを通さない）。使えないときは `/data/local/tmp/` に書き、**分割した base64** で取り込みます。base64 が欠けていれば `/sdcard` にフォールバックします。一時ファイルは必ず削除します。先に `termux-setup-storage` を一度実行してください（権限エラーのときもその案内が出ます）。
 
-まだ失敗する場合:
+まだ `invalid_image` や incomplete PNG、権限エラーになる場合:
 
 ```sh
 python -m termux_grok screen --save shot.png --prompt "この画面の操作できる部分を教えて"

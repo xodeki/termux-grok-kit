@@ -1,4 +1,5 @@
 import base64
+import errno
 import os
 import struct
 import tempfile
@@ -102,25 +103,26 @@ class Base64Transfer(unittest.TestCase):
 
     def test_screencap_via_base64(self):
         wrapped = base64.encodebytes(VALID).decode()  # line-wrapped + newline
-        runner = FakeRun([wrapped, ""])  # capture, then cleanup rm
-        out = S.screencap_png(run=runner)
+        runner = FakeRun([f"{len(VALID)}\n", wrapped, ""])
+        out = S.screencap_png(run=runner, sdcard_usable=lambda: False)
         self.assertEqual(out, VALID)
-        self.assertIn("/data/local/tmp/termux_grok_screen.png", runner.calls[0])
-        self.assertIn("base64", runner.calls[0])
-        self.assertIn('rm -f "$f"', runner.calls[0])
-        # best-effort second delete
+        self.assertIn(S.REMOTE_TMP, runner.calls[0])
+        self.assertIn("wc -c", runner.calls[0])
+        self.assertTrue(any("base64" in c for c in runner.calls))
         self.assertTrue(any('rm -f "' + S.REMOTE_TMP in c for c in runner.calls))
 
     def test_screencap_base64_with_crlf_lines(self):
         b64 = base64.b64encode(VALID).decode()
         crlf = "\r\n".join(b64[i:i + 20] for i in range(0, len(b64), 20)) + "\r\n"
-        out = S.screencap_png(run=FakeRun([crlf, ""]))
+        out = S.screencap_png(run=FakeRun([f"{len(VALID)}\n", crlf, ""]),
+                                 sdcard_usable=lambda: False)
         self.assertEqual(out, VALID)
 
     def test_screencap_repairs_crlf_payload(self):
         damaged = crlf_mode_a(VALID)
         payload = base64.b64encode(damaged).decode()
-        out = S.screencap_png(run=FakeRun([payload, ""]))
+        out = S.screencap_png(run=FakeRun([f"{len(damaged)}\n", payload, ""]),
+                                 sdcard_usable=lambda: False)
         self.assertEqual(out, VALID)
 
     def test_fallback_when_base64_missing(self):
@@ -134,8 +136,8 @@ class Base64Transfer(unittest.TestCase):
                 with open(path, "rb") as f:
                     return f.read()
 
-            runner = FakeRun([S.NO_BASE64 + "\n", "wrote", ""])
-            out = S.screencap_png(run=runner, read_file=read_file)
+            runner = FakeRun([S.NO_BASE64 + "\n", "wrote", "", ""])
+            out = S.screencap_png(run=runner, read_file=read_file, sdcard_usable=lambda: False)
             self.assertEqual(out, VALID)
             # first call was /data/local/tmp; second writes to sdcard; then both cleaned up
             self.assertIn(S.REMOTE_TMP, runner.calls[0])
@@ -144,9 +146,79 @@ class Base64Transfer(unittest.TestCase):
             self.assertTrue(any(S.REMOTE_TMP in c and "rm -f" in c for c in runner.calls))
 
     def test_invalid_payload_error(self):
+        def missing(_remote):
+            raise FileNotFoundError("no sdcard file")
         with self.assertRaises(RuntimeError) as ctx:
-            S.screencap_png(run=FakeRun(["$$$$", ""]))
-        self.assertIn("valid PNG", str(ctx.exception))
+            S.screencap_png(
+                run=FakeRun(["$$$$", "", "wrote", ""]),
+                read_file=missing,
+                sdcard_usable=lambda: False,
+            )
+        msg = str(ctx.exception).lower()
+        self.assertTrue("valid png" in msg or "size" in msg or "sdcard" in msg or "screenshot" in msg)
+
+
+    def test_prefers_sdcard_when_readable(self):
+        runner = FakeRun(["wrote", ""])
+        out = S.screencap_png(
+            run=runner,
+            read_file=lambda remote: VALID,
+            sdcard_usable=lambda: True,
+        )
+        self.assertEqual(out, VALID)
+        self.assertIn(S.SDCARD_TMP, runner.calls[0])
+        self.assertIn("screencap -p", runner.calls[0])
+        self.assertTrue(any("rm -f" in c and S.SDCARD_TMP in c for c in runner.calls))
+        # did not go through the /data/local/tmp base64 path first
+        self.assertFalse(any(S.REMOTE_TMP in c and "wc -c" in c for c in runner.calls))
+
+    def test_truncated_base64_falls_back_to_sdcard(self):
+        # Signature present, IEND missing — the real-phone PTY truncation case.
+        truncated = VALID.split(b"IEND")[0]
+        self.assertFalse(S.is_valid_png(truncated))
+        payload = base64.b64encode(truncated).decode()
+        runner = FakeRun([f"{len(truncated)}\n", payload, "wrote", "", ""])
+        calls = {"n": 0}
+
+        def read_file(remote):
+            calls["n"] += 1
+            self.assertEqual(remote, S.SDCARD_TMP)
+            return VALID
+
+        out = S.screencap_png(
+            run=runner, read_file=read_file, sdcard_usable=lambda: False,
+        )
+        self.assertEqual(out, VALID)
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(any(S.SDCARD_TMP in c and "screencap" in c for c in runner.calls))
+        self.assertTrue(any("rm -f" in c and S.SDCARD_TMP in c for c in runner.calls))
+
+    def test_sdcard_permission_mentions_setup_storage(self):
+        def denied(_remote):
+            raise PermissionError("Permission denied: /sdcard/Download/termux_grok_screen.png")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            S.screencap_png(
+                run=FakeRun(["wrote", ""]),
+                read_file=denied,
+                sdcard_usable=lambda: True,
+            )
+        msg = str(ctx.exception)
+        self.assertIn("Permission denied", msg)
+        self.assertIn("termux-setup-storage", msg)
+
+    def test_sdcard_oserror_permission_mentions_setup_storage(self):
+        def denied(_remote):
+            raise OSError(errno.EACCES, "Permission denied")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            S.screencap_png(
+                run=FakeRun(["wrote", ""]),
+                read_file=denied,
+                sdcard_usable=lambda: True,
+            )
+        self.assertIn("termux-setup-storage", str(ctx.exception))
+        self.assertIn("Permission denied", str(ctx.exception))
 
     def test_capture_script_always_deletes(self):
         script = S.capture_script()
