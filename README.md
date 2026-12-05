@@ -64,6 +64,7 @@ set -a && . ./.env && set +a
 ```sh
 python -m termux_grok otp --copy --vibrate           # wait up to 5 min for an e-mailed code
 python -m termux_grok otp --type                     # ...and type the digits into the focused field via rish
+python -m termux_grok otp --quiet                    # print only the code (for piping)
 python -m termux_grok triage --dry-run               # see what would be sent to Grok
 python -m termux_grok triage --limit 10 --lang English
 python -m termux_grok screen --prompt "What is on this screen?"
@@ -73,13 +74,27 @@ python -m termux_grok ntp
 
 Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
 
+By default `otp` prints the code on stdout and a timing report on stderr (device-local clock, `HH:MM:SS.mmm`). `--quiet` suppresses the report so only the code is printed. Example (stderr + stdout):
+
+```
+started 05:55:04.135
+Waiting up to 300s for a one-time code on 1 account(s)...
+150737
+received 05:55:12.345 (waited 8.21s)
+mail 05:55:07.000 → received in 5.35s
+copied in 0.12s
+total 8.33s
+```
+
+With `--type` the middle action line is `typed in 0.45s` instead of (or as well as) `copied in ...`. If the message has a parseable `Date` header, the `mail ... → received in ...` line is the delay from that timestamp to when the code was seen.
+
 ### Tests
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
-The tests cover code extraction, digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests cover code extraction, OTP timing-report formatting, digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ## Security / privacy notes
@@ -123,11 +138,27 @@ set -a && . ./.env && set +a
 
 ```sh
 python -m termux_grok otp --copy --vibrate
+python -m termux_grok otp --type            # rish でフォーカス中の欄に入力
+python -m termux_grok otp --quiet           # コードだけ標準出力へ（パイプ用）
 python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
 python -m termux_grok triage --limit 10
 python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"
 python -m termux_grok ntp
 ```
+
+`otp` は標準ではコードを標準出力に出し、待ち時間と処理時間を標準エラーに出します（端末のローカル時刻、`HH:MM:SS.mmm`）。`--quiet` を付けるとコードのみです。例:
+
+```
+started 05:55:04.135
+Waiting up to 300s for a one-time code on 1 account(s)...
+150737
+received 05:55:12.345 (waited 8.21s)
+mail 05:55:07.000 → received in 5.35s
+copied in 0.12s
+total 8.33s
+```
+
+`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。メールの `Date` ヘッダーが読める場合は、送信時刻からコード検知までの遅れも表示します。
 
 ### Grok API の使い方
 

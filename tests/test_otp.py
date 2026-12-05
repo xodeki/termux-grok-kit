@@ -1,7 +1,66 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from termux_grok.mail import extract_code
+from termux_grok.otp import format_local_time, format_timing_report, mail_age_seconds
 from termux_grok.triage import clean_body, mask_digits, build_prompt
+
+
+class Timing(unittest.TestCase):
+    def test_format_local_time(self):
+        dt = datetime(2026, 12, 6, 5, 55, 12, 345000)
+        self.assertEqual(format_local_time(dt.timestamp()), "05:55:12.345")
+
+    def test_format_local_time_midnight_padding(self):
+        dt = datetime(2026, 12, 6, 0, 5, 6, 7000)
+        self.assertEqual(format_local_time(dt.timestamp()), "00:05:06.007")
+
+    def test_mail_age_seconds(self):
+        received = datetime(2026, 12, 6, 5, 55, 12, 345000, tzinfo=timezone(timedelta(hours=9)))
+        header = "Sun, 06 Dec 2026 05:55:07 +0900"
+        delay = mail_age_seconds(header, received.timestamp())
+        self.assertIsNotNone(delay)
+        self.assertAlmostEqual(delay, 5.345, places=3)
+
+    def test_mail_age_unparseable(self):
+        self.assertIsNone(mail_age_seconds("", 0))
+        self.assertIsNone(mail_age_seconds("not-a-date", 0))
+
+    def test_timing_report_copy(self):
+        started = datetime(2026, 12, 6, 5, 55, 4, 135000).timestamp()
+        received = datetime(2026, 12, 6, 5, 55, 12, 345000).timestamp()
+        finished = datetime(2026, 12, 6, 5, 55, 12, 465000).timestamp()
+        lines = format_timing_report(
+            started_at=started,
+            received_at=received,
+            finished_at=finished,
+            copy_s=0.12,
+            mail_date="Sun, 06 Dec 2026 05:55:07 +0900",
+        )
+        self.assertEqual(lines[0], "received 05:55:12.345 (waited 8.21s)")
+        self.assertTrue(lines[1].startswith("mail "))
+        self.assertIn("→ received in ", lines[1])
+        self.assertEqual(lines[2], "copied in 0.12s")
+        self.assertEqual(lines[3], "total 8.33s")
+        joined = "\n".join(lines)
+        self.assertNotIn("@", joined)
+        self.assertNotIn("gmail", joined.lower())
+
+    def test_timing_report_typed_only(self):
+        started = 1000.0
+        lines = format_timing_report(
+            started_at=started,
+            received_at=started + 8.21,
+            finished_at=started + 8.66,
+            type_s=0.45,
+        )
+        self.assertEqual(lines[0], f"received {format_local_time(started + 8.21)} (waited 8.21s)")
+        self.assertEqual(lines[1], "typed in 0.45s")
+        self.assertEqual(lines[2], "total 8.66s")
+        self.assertTrue(all(not l.startswith("mail ") for l in lines))
+        self.assertTrue(all(not l.startswith("copied ") for l in lines))
+
+
 
 
 class ExtractCode(unittest.TestCase):

@@ -9,25 +9,46 @@ from . import __version__
 
 
 def cmd_otp(a) -> int:
+    import time
     from . import mail, otp
     accounts = mail.load_accounts(a.accounts_file)
     if a.only:
         accounts = [x for x in accounts if a.only.lower() in x.user.lower()]
-    print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...", file=sys.stderr)
+    started_at = time.time()
+    if not a.quiet:
+        print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
+        print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...",
+              file=sys.stderr)
     res = otp.wait_for_code(accounts, timeout=a.timeout)
     if not res:
         print("timeout: no code received", file=sys.stderr)
         return 1
     print(res["code"])
-    print(f"(from {res['account']}: {res['subject']})", file=sys.stderr)
+    copy_s = type_s = None
     if a.copy:
+        t0 = time.time()
         otp.copy_to_clipboard(res["code"])
+        copy_s = time.time() - t0
     if a.type:
         from .shizuku import Rish
+        t0 = time.time()
         with Rish() as r:
             r.type_digits(res["code"])
+        type_s = time.time() - t0
     if a.vibrate:
         otp.vibrate()
+    finished_at = time.time()
+    if not a.quiet:
+        for line in otp.format_timing_report(
+            started_at=started_at,
+            received_at=res.get("received_at", finished_at),
+            finished_at=finished_at,
+            copy_s=copy_s,
+            type_s=type_s,
+            mail_date=res.get("date") or "",
+        ):
+            print(line, file=sys.stderr)
+        print(f"(from {res['account']}: {res['subject']})", file=sys.stderr)
     return 0
 
 
@@ -93,6 +114,8 @@ def main(argv=None) -> int:
     o.add_argument("--copy", action="store_true", help="copy to clipboard (termux-api)")
     o.add_argument("--type", action="store_true", help="type digits into focused field via Shizuku/rish")
     o.add_argument("--vibrate", action="store_true")
+    o.add_argument("--quiet", action="store_true",
+                   help="print only the code on stdout (no timing or status on stderr)")
     o.set_defaults(fn=cmd_otp)
 
     t = sub.add_parser("triage", help="classify/summarise recent mail with the Grok API")
