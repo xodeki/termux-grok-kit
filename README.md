@@ -1,0 +1,138 @@
+# termux-grok-kit
+
+Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
+
+- `otp` – wait for a one-time code that arrives in *your own* mailbox (IMAP), then print / copy / type it. Runs 100% locally.
+- `triage` – classify and summarise your recent e-mails with **Grok** (Responses API). One-time codes and other long numbers are masked on-device before anything is sent.
+- `screen` – describe the current Android screen with **Grok vision** (screenshot captured through Shizuku/`rish`, or any PNG).
+- `ntp` – show how far your device clock is from NTP time.
+
+Pure standard library (Python ≥ 3.9). No scraping, no purchase automation, no bypassing of any site's protections.
+
+> English first, 日本語は [下](#日本語) にあります。
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Android phone
+      T[Termux<br/>termux_grok CLI]
+      S[Shizuku + rish<br/>screencap / input keyevent]
+      A[Termux:API<br/>clipboard, vibrate]
+    end
+    M[(Your mailbox<br/>IMAP, read-only)]
+    G[[Grok API<br/>api.x.ai /v1/responses]]
+
+    M -- BODY.PEEK --> T
+    T -- otp: code stays local --> A
+    T -- otp --type --> S
+    T -- triage: masked text only --> G
+    S -- screen: PNG --> T
+    T -- screen: image + prompt --> G
+    G -- JSON / text --> T
+```
+
+## How the Grok API is used
+
+`termux_grok/grok.py` is a ~100 line stdlib client for `POST https://api.x.ai/v1/responses`
+(`Authorization: Bearer $XAI_API_KEY`, model from `XAI_MODEL`, default `grok-4.7`).
+
+| Command | What is sent to Grok | What comes back |
+|---|---|---|
+| `triage` | sender, subject and first 600 chars of up to N recent mails, URLs replaced by `<url>`, every run of 4+ digits replaced by `####` | JSON array `{id, category, urgent, summary}` rendered in the terminal |
+| `screen` | a screenshot + your prompt (asks for confirmation first unless `--yes`) | plain-text description of the UI |
+
+`triage --dry-run` prints the exact prompt that would be sent and makes no API call. The OTP command never contacts any API.
+
+## Setup on Termux
+
+```sh
+pkg update && pkg install python git termux-api
+git clone https://github.com/xodeki/termux-grok-kit && cd termux-grok-kit
+
+cp .env.example .env && chmod 600 .env     # fill in XAI_API_KEY, GMAIL_ADDRESS, GMAIL_APP_PASSWORD
+set -a && . ./.env && set +a
+```
+
+* **xAI API key:** <https://console.x.ai>
+* **Gmail app password:** turn on 2-step verification, then <https://myaccount.google.com/apppasswords>. IMAP must be enabled. For Yahoo! JAPAN etc. set `IMAP_HOST`.
+* **Optional – Shizuku / rish** (only for `--type` and `screen` capture): install [Shizuku](https://shizuku.rikka.app/), start it, export `rish` into Termux following its docs, so `rish` is on `PATH`.
+* **Optional – Termux:API** app + `pkg install termux-api` for `--copy` / `--vibrate`.
+
+### Usage
+
+```sh
+python -m termux_grok otp --copy --vibrate           # wait up to 5 min for an e-mailed code
+python -m termux_grok otp --type                     # ...and type the digits into the focused field via rish
+python -m termux_grok triage --dry-run               # see what would be sent to Grok
+python -m termux_grok triage --limit 10 --lang English
+python -m termux_grok screen --prompt "What is on this screen?"
+python -m termux_grok screen --image shot.png --yes
+python -m termux_grok ntp
+```
+
+Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
+
+### Tests
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The tests cover code extraction, digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
+
+## Security / privacy notes
+
+* Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
+* Mail is opened read-only and never marked as read.
+* Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
+* A screenshot can contain private information – review before sending.
+
+## License
+
+MIT
+
+---
+
+## 日本語
+
+Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開発者向けツール集です。標準ライブラリのみで動作します。
+
+- `otp` – **自分の**メールボックスに届くワンタイムコードをIMAPで待ち受け、表示・コピー・入力します（処理はすべて端末内）。
+- `triage` – 直近のメールを **Grok** で分類・要約します。ワンタイムコードなど4桁以上の数字は、送信前に端末上で `####` に置き換えます。
+- `screen` – 現在の画面を **Grok のビジョン**で説明します（Shizuku/`rish` でスクリーンショット取得、または任意のPNG）。
+- `ntp` – 端末時計とNTP時刻のずれを表示します。
+
+購入の自動化や、サイト側の保護の回避は行いません。
+
+### セットアップ
+
+```sh
+pkg update && pkg install python git termux-api
+git clone https://github.com/xodeki/termux-grok-kit && cd termux-grok-kit
+cp .env.example .env && chmod 600 .env    # XAI_API_KEY / GMAIL_ADDRESS / GMAIL_APP_PASSWORD を記入
+set -a && . ./.env && set +a
+```
+
+- xAI APIキー: <https://console.x.ai>
+- Gmailアプリパスワード: 2段階認証を有効にして <https://myaccount.google.com/apppasswords> で発行（IMAP有効化が必要）。Yahoo!メール等は `IMAP_HOST` を設定。
+- 任意: Shizuku と `rish`（`--type` とスクリーンショット取得に必要）、Termux:API（`--copy` / `--vibrate`）。
+
+### 使い方
+
+```sh
+python -m termux_grok otp --copy --vibrate
+python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
+python -m termux_grok triage --limit 10
+python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"
+python -m termux_grok ntp
+```
+
+### Grok API の使い方
+
+`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`otp` は一切APIに接続しません。
+
+### 注意
+
+テストはモックサーバーで行っており、実際のxAI API・メールボックス・`rish` を使った動作は自動テストの対象外です。自分のメールボックスにのみ使用してください。

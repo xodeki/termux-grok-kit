@@ -1,0 +1,126 @@
+"""Command line entry point:  python -m termux_grok <command>"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import __version__
+
+
+def cmd_otp(a) -> int:
+    from . import mail, otp
+    accounts = mail.load_accounts(a.accounts_file)
+    if a.only:
+        accounts = [x for x in accounts if a.only.lower() in x.user.lower()]
+    print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...", file=sys.stderr)
+    res = otp.wait_for_code(accounts, timeout=a.timeout)
+    if not res:
+        print("timeout: no code received", file=sys.stderr)
+        return 1
+    print(res["code"])
+    print(f"(from {res['account']}: {res['subject']})", file=sys.stderr)
+    if a.copy:
+        otp.copy_to_clipboard(res["code"])
+    if a.type:
+        from .shizuku import Rish
+        with Rish() as r:
+            r.type_digits(res["code"])
+    if a.vibrate:
+        otp.vibrate()
+    return 0
+
+
+def cmd_triage(a) -> int:
+    from . import mail, triage
+    from .grok import GrokClient
+    accounts = mail.load_accounts(a.accounts_file)
+    msgs = mail.recent_messages(accounts[0], limit=a.limit)
+    if not msgs:
+        print("no messages")
+        return 0
+    if a.dry_run:
+        print("--- instructions ---\n" + triage.INSTRUCTIONS.replace("{lang}", a.lang))
+        print("--- prompt that WOULD be sent to api.x.ai ---\n" + triage.build_prompt(msgs))
+        return 0
+    client = GrokClient()
+    rows = triage.triage(msgs, client, lang=a.lang)
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        for r in rows:
+            i = int(r.get("id", 0)) - 1
+            subj = msgs[i][1] if 0 <= i < len(msgs) else "?"
+            flag = "!" if r.get("urgent") else " "
+            print(f"{flag} [{r.get('category','?'):<14}] {subj[:50]}\n    {r.get('summary','')}")
+    return 0
+
+
+def cmd_screen(a) -> int:
+    from .grok import GrokClient
+    if a.image:
+        with open(a.image, "rb") as f:
+            png = f.read()
+    else:
+        from .shizuku import screencap_png
+        png = screencap_png()
+    if not a.yes:
+        ans = input("This sends a screenshot to api.x.ai. Screens can show private data. Continue? [y/N] ")
+        if ans.strip().lower() != "y":
+            return 1
+    client = GrokClient()
+    print(client.ask(a.prompt, images=[png], max_output_tokens=800,
+                     instructions="You are an Android accessibility helper. Be concise."))
+    return 0
+
+
+def cmd_ntp(a) -> int:
+    from .ntp import get_offset
+    off, srv = get_offset()
+    print(f"clock offset vs {srv}: {off:+.3f} s (positive = device clock is behind)")
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="termux_grok", description=__doc__)
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    o = sub.add_parser("otp", help="wait for an e-mailed one-time code (local only)")
+    o.add_argument("--accounts-file")
+    o.add_argument("--only", help="substring filter on account address")
+    o.add_argument("--timeout", type=float, default=300)
+    o.add_argument("--copy", action="store_true", help="copy to clipboard (termux-api)")
+    o.add_argument("--type", action="store_true", help="type digits into focused field via Shizuku/rish")
+    o.add_argument("--vibrate", action="store_true")
+    o.set_defaults(fn=cmd_otp)
+
+    t = sub.add_parser("triage", help="classify/summarise recent mail with the Grok API")
+    t.add_argument("--accounts-file")
+    t.add_argument("--limit", type=int, default=10)
+    t.add_argument("--lang", default="Japanese")
+    t.add_argument("--json", action="store_true")
+    t.add_argument("--dry-run", action="store_true", help="show what would be sent; no API call")
+    t.set_defaults(fn=cmd_triage)
+
+    s = sub.add_parser("screen", help="describe the current screen (or an image) with Grok vision")
+    s.add_argument("--image", help="use this PNG instead of capturing via Shizuku")
+    s.add_argument("--prompt", default="Describe what is on this Android screen and list the tappable controls.")
+    s.add_argument("--yes", action="store_true", help="skip the privacy confirmation")
+    s.set_defaults(fn=cmd_screen)
+
+    n = sub.add_parser("ntp", help="show device clock offset against NTP")
+    n.set_defaults(fn=cmd_ntp)
+
+    a = p.parse_args(argv)
+    try:
+        return a.fn(a)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:  # concise errors for CLI users
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

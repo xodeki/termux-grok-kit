@@ -1,0 +1,15 @@
+.env
+*.env
+!.env.example
+accounts*
+.gmail_otp_config
+*.log
+state.json
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+*.egg-info/
+screenshots/
+dump-*.html
