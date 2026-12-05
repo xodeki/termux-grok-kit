@@ -40,6 +40,11 @@ class MockIMAPServer:
         self.lock = threading.Lock()
         self.internaldate = "06-Dec-2026 06:03:47 +0900"
         self.status_calls = 0
+        self.noop_calls = 0
+        self.search_calls = 0
+        self.examine_calls = 0
+        self.status_cached = False
+        self._status_view = 1
 
     def start(self):
         self._thread.start()
@@ -61,6 +66,7 @@ class MockIMAPServer:
         with self.lock:
             self.exists += 1
             self.uidnext += 1
+            # STATUS cache stays stale unless a cache-busting command runs.
 
     def _run(self):
         try:
@@ -141,15 +147,27 @@ class MockIMAPServer:
                 send(f"* CAPABILITY {caps}\r\n".encode())
                 send(f"{tag} OK logged in\r\n".encode())
             elif verb in ("SELECT", "EXAMINE"):
-                send(f"* {self.exists} EXISTS\r\n".encode())
-                send(f"* OK [UIDNEXT {self.uidnext}]\r\n".encode())
+                with self.lock:
+                    if verb == "EXAMINE":
+                        self.examine_calls += 1
+                    exists = self.exists
+                    nxt = self.uidnext
+                    self._status_view = nxt
+                send(f"* {exists} EXISTS\r\n".encode())
+                send(f"* OK [UIDNEXT {nxt}]\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "NOOP":
+                with self.lock:
+                    self.noop_calls += 1
+                    exists = self.exists
+                    nxt = self.uidnext
+                    self._status_view = nxt
+                send(f"* {exists} EXISTS\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "STATUS":
                 with self.lock:
-                    nxt = self.uidnext
                     self.status_calls += 1
+                    nxt = self._status_view if self.status_cached else self.uidnext
                 send(f"* STATUS INBOX (UIDNEXT {nxt})\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "IDLE":
@@ -173,6 +191,25 @@ class MockIMAPServer:
                     if line2.strip().upper() == b"DONE":
                         send(f"{tag} OK idle ended\r\n".encode())
                         break
+            elif verb == "UID" and args.upper().startswith("SEARCH"):
+                # UID SEARCH UID 5:*  (or SEARCH UID 5:*)
+                self.search_calls += 1
+                start_uid, end_uid = 1, 2**31 - 1
+                upper = args.upper()
+                import re as _re
+                mrange = _re.search(r"UID\s+(\d+)(?::(\d+|\*))?", upper)
+                if mrange:
+                    start_uid = int(mrange.group(1))
+                    if mrange.group(2) and mrange.group(2) != "*":
+                        end_uid = int(mrange.group(2))
+                with self.lock:
+                    low = self.uidnext - self.exists
+                    high = self.uidnext - 1
+                    self._status_view = self.uidnext
+                found = [u for u in range(max(low, start_uid), high + 1) if u <= end_uid] if high >= low else []
+                body = " ".join(str(u) for u in found)
+                send(f"* SEARCH {body}\r\n".encode() if body else b"* SEARCH\r\n")
+                send(f"{tag} OK done\r\n".encode())
             elif verb == "UID" and args.upper().startswith("FETCH"):
                 # UID FETCH 1 (...)
                 rest2 = args.split(None, 1)[1]  # '1 (...)'
@@ -496,6 +533,78 @@ class IdleAndFetch(unittest.TestCase):
         # Without EXISTS, IDLE should time out (the point of comparing --mode idle).
         self.assertIsNone(res)
         self.assertGreaterEqual(elapsed, 0.6)
+
+    def _hybrid(self, srv, poll_method, timeout=5.0, poll=0.15):
+        from termux_grok import otp
+
+        def opener(acct, mailbox):
+            return _connect(srv.port)
+
+        def add_soon():
+            time.sleep(0.2)
+            srv.silent_add()
+
+        threading.Thread(target=add_soon, daemon=True).start()
+        t0 = time.time()
+        res = otp.wait_for_code(
+            [mail.Account("user", "pass", "127.0.0.1")],
+            timeout=timeout,
+            poll=poll,
+            mode="hybrid",
+            poll_method=poll_method,
+            opener=opener,
+        )
+        return res, time.time() - t0
+
+    def test_hybrid_noop_detects_when_status_is_cached(self):
+        srv = self._serve()
+        srv.status_cached = True
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        res, elapsed = self._hybrid(srv, "noop")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["code"], "123456")
+        self.assertEqual(res.get("detected_via"), "poll")
+        self.assertLess(elapsed, 2.0, f"noop should beat cached STATUS, took {elapsed:.2f}s")
+        self.assertGreaterEqual(srv.noop_calls, 1)
+
+    def test_hybrid_status_misses_cached_uidnext(self):
+        srv = self._serve()
+        srv.status_cached = True
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        res, elapsed = self._hybrid(srv, "status", timeout=0.8, poll=0.15)
+        self.assertIsNone(res, "STATUS-only should not see a cached UIDNEXT")
+        self.assertGreaterEqual(elapsed, 0.6)
+
+    def test_hybrid_search_detects_when_status_is_cached(self):
+        srv = self._serve()
+        srv.status_cached = True
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        res, elapsed = self._hybrid(srv, "search")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["code"], "123456")
+        self.assertEqual(res.get("detected_via"), "poll")
+        self.assertLess(elapsed, 2.0)
+        self.assertGreaterEqual(srv.search_calls, 1)
+
+    def test_hybrid_examine_detects_when_status_is_cached(self):
+        srv = self._serve()
+        srv.status_cached = True
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        res, elapsed = self._hybrid(srv, "examine")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["code"], "123456")
+        self.assertEqual(res.get("detected_via"), "poll")
+        self.assertLess(elapsed, 2.0)
+        self.assertGreaterEqual(srv.examine_calls, 1)
+
+    def test_parse_search_uids(self):
+        self.assertEqual(mail.parse_search_uids([b"5 6 7"]), [5, 6, 7])
+        self.assertEqual(mail.parse_search_uids([b"", None, b"12"]), [12])
+        self.assertEqual(mail.parse_search_uids([None]), [])
 
     def test_warmup_missing_binary_is_silent(self):
         # Must not raise if termux-battery-status is absent (this Linux box).

@@ -84,7 +84,8 @@ def cmd_otp(a) -> int:
         print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
         print(
             f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} "
-            f"account(s) [{getattr(a, 'mode', 'hybrid')}, {getattr(a, 'mailbox', 'INBOX')}]...",
+            f"account(s) [{getattr(a, 'mode', 'hybrid')}, {getattr(a, 'mailbox', 'INBOX')}"
+            f", {getattr(a, 'poll_method', 'noop')}]...",
             file=sys.stderr,
         )
     res = otp.wait_for_code(
@@ -92,6 +93,7 @@ def cmd_otp(a) -> int:
         timeout=a.timeout,
         mode=getattr(a, "mode", "hybrid"),
         mailbox=getattr(a, "mailbox", "INBOX"),
+        poll_method=getattr(a, "poll_method", "noop"),
     )
     if not res:
         if rish_thread is not None:
@@ -132,6 +134,7 @@ def cmd_otp(a) -> int:
             type_s=type_s,
             mail_date=res.get("date") or "",
             internaldate=res.get("internaldate"),
+            detected_via=res.get("detected_via"),
         ):
             print(line, file=sys.stderr)
         if getattr(a, "show_source", False):
@@ -325,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--mailbox",
         default="INBOX",
         help="IMAP mailbox to watch (default INBOX; Gmail category tabs still land in INBOX)",
+    )
+    o.add_argument(
+        "--poll-method",
+        choices=("noop", "search", "examine", "status"),
+        default="noop",
+        help="poll connection method (default noop: NOOP+STATUS on selected INBOX)",
     )
     o.set_defaults(fn=cmd_otp)
 

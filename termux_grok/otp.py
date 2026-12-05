@@ -61,6 +61,7 @@ def format_timing_report(
     printed_s: float | None = None,
     mail_date: str | None = None,
     internaldate: float | None = None,
+    detected_via: str | None = None,
 ) -> list[str]:
     """Human-readable timing lines (no account addresses)."""
     lines = [
@@ -79,9 +80,10 @@ def format_timing_report(
         parts.append(bit)
     if parts:
         detect_from = arrived if arrived is not None else composed
+        via = f" via {detected_via}" if detected_via in ("poll", "idle") else ""
         parts.append(
             f"received {format_local_time(received_at)} "
-            f"({received_at - detect_from:+.1f}s detect)"
+            f"({received_at - detect_from:+.1f}s detect{via})"
         )
         lines.append(" → ".join(parts))
     if printed_s is not None:
@@ -94,7 +96,10 @@ def format_timing_report(
     return lines
 
 
-def _scan_new_uids(m, nxt: int, new: int, acct, result: dict, lock: threading.Lock) -> bool:
+def _scan_new_uids(
+    m, nxt: int, new: int, acct, result: dict, lock: threading.Lock,
+    detected_via: str | None = None,
+) -> bool:
     """Fetch UIDs (newest first). Return True if a code was stored and STOP set."""
     for uid in range(new - 1, nxt - 1, -1):
         msg = mail.fetch_message(m, uid)
@@ -113,6 +118,7 @@ def _scan_new_uids(m, nxt: int, new: int, acct, result: dict, lock: threading.Lo
                     date=msg.get("Date") or "",
                     internaldate=getattr(msg, "_internaldate_ts", None),
                     received_at=time.time(),
+                    detected_via=detected_via,
                 )
                 STOP.set()
         return True
@@ -129,11 +135,13 @@ def _watch(
     mailbox: str,
     opener,
     fallback_to_poll: bool,
+    poll_method: str = "noop",
 ) -> None:
     deadline = time.time() + timeout
     m = None
     nxt = 0
     use_idle = mode == "idle"
+    via = "idle" if mode == "idle" else "poll"
     try:
         while not STOP.is_set() and time.time() < deadline:
             try:
@@ -145,6 +153,7 @@ def _watch(
                         if not use_idle:
                             if not fallback_to_poll:
                                 return
+                            via = "poll"
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     break
@@ -159,28 +168,33 @@ def _watch(
                         if not fallback_to_poll:
                             return
                         use_idle = False
+                        via = "poll"
                         continue
                     # Pure IDLE: only inspect UIDNEXT after an EXISTS-style push.
-                    # Delayed Gmail IDLE is why --mode hybrid also polls STATUS.
                     if not changed:
                         continue
+                    new = mail.uidnext(m, mailbox)
                 else:
                     end_cycle = time.time() + min(60.0, remaining)
                     saw = False
+                    new = nxt
                     while not STOP.is_set() and time.time() < end_cycle:
-                        new = mail.uidnext(m, mailbox)
+                        new = mail.poll_uidnext(
+                            m, mailbox, method=poll_method, since_uid=nxt,
+                        )
                         if new > nxt:
                             saw = True
                             break
                         time.sleep(poll)
-                    if not saw and (STOP.is_set() or time.time() >= deadline):
-                        break
+                    if not saw:
+                        if STOP.is_set() or time.time() >= deadline:
+                            break
+                        continue
                 if STOP.is_set():
                     break
-                new = mail.uidnext(m, mailbox)
                 if new <= nxt:
                     continue
-                if _scan_new_uids(m, nxt, new, acct, result, lock):
+                if _scan_new_uids(m, nxt, new, acct, result, lock, detected_via=via):
                     return
                 nxt = new
             except Exception:
@@ -206,11 +220,14 @@ def wait_for_code(
     mode: str = "hybrid",
     mailbox: str = "INBOX",
     opener=None,
+    poll_method: str = "noop",
 ) -> dict | None:
     """Watch all accounts in parallel; return a result dict or None on timeout.
 
-    mode: "hybrid" (IDLE + a second connection polling STATUS every 0.5s;
-    first to see a new UID wins), "idle", or "poll".
+    mode: "hybrid" (IDLE + a second connection polling every 0.5s; first to
+    see a new UID wins), "idle", or "poll".
+    poll_method: "noop" (default, NOOP+STATUS on a selected INBOX, like the
+    earlier Termux helper), "search", "examine", or "status".
     opener(acct, mailbox) may be injected in tests; default is mail.connect.
     """
     STOP.clear()
@@ -220,6 +237,9 @@ def wait_for_code(
     if mode not in ("hybrid", "idle", "poll"):
         mode = "hybrid"
     mailbox = (mailbox or "INBOX").strip() or "INBOX"
+    poll_method = (poll_method or "noop").lower()
+    if poll_method not in mail.POLL_METHODS:
+        poll_method = "noop"
 
     def _open(acct, box):
         if opener is not None:
@@ -231,18 +251,18 @@ def wait_for_code(
         if mode == "hybrid":
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False),
+                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False, poll_method),
                 daemon=True,
             ))
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False),
+                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False, poll_method),
                 daemon=True,
             ))
         else:
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle"),
+                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle", poll_method),
                 daemon=True,
             ))
     for t in threads:

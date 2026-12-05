@@ -69,6 +69,31 @@ class Timing(unittest.TestCase):
         )
         self.assertNotIn("@", "\n".join(lines))
 
+    def test_timing_breakdown_includes_detected_via(self):
+        tz = timezone(timedelta(hours=9))
+        composed = datetime(2026, 12, 6, 7, 1, 2, tzinfo=tz)
+        arrived = datetime(2026, 12, 6, 7, 1, 15, tzinfo=tz)
+        received = datetime(2026, 12, 6, 7, 1, 16, 200000, tzinfo=tz)
+        lines = format_timing_report(
+            started_at=composed.timestamp(),
+            received_at=received.timestamp(),
+            finished_at=received.timestamp() + 0.5,
+            mail_date="Sun, 06 Dec 2026 07:01:02 +0900",
+            internaldate=arrived.timestamp(),
+            detected_via="poll",
+        )
+        self.assertIn("(+1.2s detect via poll)", lines[1])
+        self.assertNotIn("@", "\n".join(lines))
+        lines_idle = format_timing_report(
+            started_at=composed.timestamp(),
+            received_at=received.timestamp(),
+            finished_at=received.timestamp() + 0.5,
+            mail_date="Sun, 06 Dec 2026 07:01:02 +0900",
+            internaldate=arrived.timestamp(),
+            detected_via="idle",
+        )
+        self.assertIn("(+1.2s detect via idle)", lines_idle[1])
+
     def test_internaldate_utc_converted_to_local(self):
         # 22:01:15 +0000 is 07:01:15 the next day in Asia/Tokyo (the device zone).
         ts = parse_internaldate('INTERNALDATE "06-Dec-2026 22:01:15 +0000"')

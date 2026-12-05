@@ -95,7 +95,7 @@ def connect(acct: Account, mailbox: str = "INBOX") -> imaplib.IMAP4:
 
 
 def uidnext(m: imaplib.IMAP4, mailbox: str | None = None) -> int:
-    """Return UIDNEXT via STATUS (no NOOP). Status every 0.5s is fine in practice."""
+    """Return UIDNEXT via STATUS alone (may be cached on some Gmail sessions)."""
     box = mailbox or getattr(m, "_mailbox", None) or "INBOX"
     typ, d = m.status(quote_mailbox(box), "(UIDNEXT)")
     if typ != "OK" or not d or d[0] is None:
@@ -105,6 +105,83 @@ def uidnext(m: imaplib.IMAP4, mailbox: str | None = None) -> int:
     if not match:
         raise RuntimeError(f"UIDNEXT not found in {blob!r}")
     return int(match.group(1))
+
+
+def uidnext_from_responses(m: imaplib.IMAP4) -> int | None:
+    """Read UIDNEXT from untagged responses (after SELECT/EXAMINE)."""
+    items = list(m.untagged_responses.get("UIDNEXT") or [])
+    if items:
+        raw = items[-1]
+        blob = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode()
+        match = re.search(rb"(\d+)", blob)
+        if match:
+            return int(match.group(1))
+    for item in m.untagged_responses.get("OK") or []:
+        blob = item if isinstance(item, (bytes, bytearray)) else str(item).encode()
+        match = re.search(rb"UIDNEXT (\d+)", blob)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def parse_search_uids(data) -> list[int]:
+    uids: list[int] = []
+    for item in data or []:
+        if not item:
+            continue
+        blob = item if isinstance(item, (bytes, bytearray)) else str(item).encode()
+        for part in blob.split():
+            if part.isdigit():
+                uids.append(int(part))
+    return uids
+
+
+POLL_METHODS = ("noop", "search", "examine", "status")
+
+
+def poll_uidnext(
+    m: imaplib.IMAP4,
+    mailbox: str | None = None,
+    method: str = "noop",
+    since_uid: int | None = None,
+) -> int:
+    """Look for a new UIDNEXT using one poll method on a selected mailbox.
+
+    - noop (default): NOOP then STATUS UIDNEXT — matches the earlier Termux
+      helper (otp_idle.py) on a persistent selected INBOX.
+    - search: UID SEARCH UID <since_uid>:* (since_uid is usually current UIDNEXT).
+    - examine: re-EXAMINE the mailbox and read the fresh UIDNEXT.
+    - status: STATUS UIDNEXT only (Gmail may serve a cached value).
+    """
+    method = (method or "noop").lower()
+    if method not in POLL_METHODS:
+        method = "noop"
+    box = mailbox or getattr(m, "_mailbox", None) or "INBOX"
+    if method == "status":
+        return uidnext(m, box)
+    if method == "noop":
+        typ, _ = m.noop()
+        if typ != "OK":
+            raise RuntimeError("NOOP failed")
+        return uidnext(m, box)
+    if method == "examine":
+        typ, _ = m.select(quote_mailbox(box), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"EXAMINE {box!r} failed")
+        setattr(m, "_mailbox", box)
+        got = uidnext_from_responses(m)
+        if got is not None:
+            return got
+        return uidnext(m, box)
+    # search
+    start = since_uid if since_uid and since_uid > 0 else 1
+    typ, data = m.uid("SEARCH", "UID", f"{start}:*")
+    if typ != "OK":
+        raise RuntimeError("UID SEARCH failed")
+    uids = parse_search_uids(data)
+    if not uids:
+        return start
+    return max(uids) + 1
 
 
 def _decode_header_value(value: str) -> str:
