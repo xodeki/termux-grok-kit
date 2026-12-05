@@ -12,23 +12,54 @@ from . import __version__
 
 
 
-def _try_type_digits(code: str) -> float | None:
+def _warmup_rish(holder: dict) -> None:
+    """Start a persistent rish shell while we wait for mail (avoids ~1–2s startup)."""
+    from . import shizuku
+    if not shizuku.available():
+        return
+    try:
+        holder["shell"] = shizuku.Rish()
+    except Exception:
+        pass  # _try_type_digits will retry or warn
+
+
+def _close_rish(shell) -> None:
+    if shell is None:
+        return
+    try:
+        shell.close()
+    except Exception:
+        pass
+
+
+def _try_type_digits(code: str, shell=None) -> float | None:
     """Type the code via rish. Return elapsed seconds on success, else None.
 
     Missing or failing rish is a warning, not an error: the code has already
-    been printed, and vibrate/copy should still run.
+    been printed, and vibrate/copy should still run. A pre-started `shell`
+    skips rish startup; if it is missing we try to open one now.
     """
     from . import shizuku
-    if not shizuku.available():
-        print("rish not found; skipped typing (use --no-type to silence)", file=sys.stderr)
-        return None
+    own = False
+    if shell is None:
+        if not shizuku.available():
+            print("rish not found; skipped typing (use --no-type to silence)", file=sys.stderr)
+            return None
+        try:
+            shell = shizuku.Rish()
+            own = True
+        except Exception as e:
+            print(f"rish failed; skipped typing (use --no-type to silence): {e}", file=sys.stderr)
+            return None
     t0 = time.time()
     try:
-        with shizuku.Rish() as r:
-            r.type_digits(code)
+        shell.type_digits(code)
     except Exception as e:
         print(f"rish failed; skipped typing (use --no-type to silence): {e}", file=sys.stderr)
         return None
+    finally:
+        if own:
+            _close_rish(shell)
     return time.time() - t0
 
 
@@ -43,12 +74,21 @@ def cmd_otp(a) -> int:
     if a.copy:
         # Harmless Termux:API probe only — never reads or writes the clipboard.
         threading.Thread(target=otp.warmup_termux_api, daemon=True).start()
+    rish_holder: dict = {}
+    rish_thread = None
+    if a.type:
+        # Open rish while IMAP wait runs so typing does not pay startup (~1–2s).
+        rish_thread = threading.Thread(target=_warmup_rish, args=(rish_holder,), daemon=True)
+        rish_thread.start()
     if not a.quiet:
         print(f"started {otp.format_local_time(started_at)}", file=sys.stderr)
         print(f"Waiting up to {a.timeout:.0f}s for a one-time code on {len(accounts)} account(s)...",
               file=sys.stderr)
     res = otp.wait_for_code(accounts, timeout=a.timeout)
     if not res:
+        if rish_thread is not None:
+            rish_thread.join(timeout=2)
+        _close_rish(rish_holder.get("shell"))
         print("timeout: no code received", file=sys.stderr)
         return 1
     # Print the code first so a slow clipboard never delays seeing it.
@@ -67,8 +107,11 @@ def cmd_otp(a) -> int:
                 copy_box["s"] = time.time() - t0
         copy_thread = threading.Thread(target=_copy, daemon=True)
         copy_thread.start()
+    if rish_thread is not None:
+        rish_thread.join(timeout=8)
     if a.type:
-        type_s = _try_type_digits(res["code"])
+        type_s = _try_type_digits(res["code"], shell=rish_holder.get("shell"))
+    _close_rish(rish_holder.get("shell"))
     if a.vibrate:
         otp.vibrate()
     finished_at = time.time()  # does not wait for Termux:API clipboard
@@ -82,7 +125,13 @@ def cmd_otp(a) -> int:
             mail_date=res.get("date") or "",
         ):
             print(line, file=sys.stderr)
-        print(f"(from {res['account']}: {res['subject']})", file=sys.stderr)
+        if getattr(a, "show_source", False):
+            sender = mail.format_sender(
+                res.get("from_header") or "",
+                own_addresses=[res.get("account") or ""],
+            )
+            subject = res.get("subject") or ""
+            print(f"(from {sender}: {subject})", file=sys.stderr)
     if copy_thread is not None:
         copy_thread.join(timeout=20)
         if not a.quiet and "s" in copy_box:
@@ -252,6 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     o.add_argument("--quiet", action="store_true",
                    help="print only the code on stdout (no timing or status on stderr)")
+    o.add_argument(
+        "--show-source",
+        action="store_true",
+        help="print sender display name/domain and subject (never your mailbox address)",
+    )
     o.set_defaults(fn=cmd_otp)
 
     t = sub.add_parser("triage", help="classify/summarise recent mail with the Grok API")

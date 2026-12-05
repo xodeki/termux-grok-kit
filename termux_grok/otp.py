@@ -119,6 +119,7 @@ def _watch(acct: mail.Account, timeout: float, poll: float, result: dict, lock: 
                                     code=code,
                                     account=acct.user,
                                     subject=mail.subject_of(msg),
+                                    from_header=mail.from_header_of(msg),
                                     date=msg.get("Date") or "",
                                     received_at=time.time(),
                                 )

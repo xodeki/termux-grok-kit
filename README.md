@@ -65,6 +65,7 @@ set -a && . ./.env && set +a
 python -m termux_grok otp                            # wait, type into the focused field, vibrate
 python -m termux_grok otp --no-type --no-vibrate     # print only (no typing, no vibrate)
 python -m termux_grok otp --copy                     # also copy to the clipboard
+python -m termux_grok otp --show-source              # also print sender name/domain and subject
 python -m termux_grok otp --quiet                    # print only the code (for piping)
 python -m termux_grok triage --dry-run               # see what would be sent to Grok
 python -m termux_grok triage --limit 10 --lang English
@@ -80,6 +81,8 @@ By default `screen` picks the newest `.png` under `/sdcard/Pictures/Screenshots`
 Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
 
 By default `otp` types the code into the focused field (Shizuku/`rish`) and vibrates when it arrives; `--copy` is off unless you pass `--copy`. Switch to the target app and focus the input field while waiting, so the digits land in the right place. `--no-type` and `--no-vibrate` turn those off; `--no-copy` is accepted but is already the default. If `rish` is not on `PATH` (or typing fails), the code is still printed, vibrate/copy still run, and a warning is written to stderr: `rish not found; skipped typing (use --no-type to silence)`.
+
+Default output never includes your mailbox address (or any other e-mail address), so it is safe to record. `--show-source` adds a final stderr line with the sender's display name and domain plus the subject, for example `(from Pokemon Center (pokemon.co.jp): 【ポケモンセンターオンライン】…)`. It never prints your account address; if an address is shown it is masked (`a***@example.com`).
 
 By default `otp` prints the code on stdout and a timing report on stderr (device-local clock, `HH:MM:SS.mmm`). `--quiet` suppresses the timing report so only the code is printed on stdout; warnings (for example a missing `rish`) may still go to stderr. Example (stderr + stdout):
 
@@ -164,6 +167,7 @@ set -a && . ./.env && set +a
 python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
 python -m termux_grok otp --no-type --no-vibrate     # 表示のみ（入力も振動もしない）
 python -m termux_grok otp --copy                     # クリップボードにもコピー
+python -m termux_grok otp --show-source              # 送信者の表示名/ドメインと件名も出す
 python -m termux_grok otp --quiet                    # コードだけ標準出力へ（パイプ用）
 python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
 python -m termux_grok triage --limit 10
@@ -177,6 +181,8 @@ python -m termux_grok ntp
 `screen` の既定は、`/sdcard/Pictures/Screenshots`、`/sdcard/DCIM/Screenshots`、または Termux の `~/storage/pictures|dcim/Screenshots`（`termux-setup-storage` 後）にある最新の `.png` です。確認の前に、標準エラーへファイル名と経過時間を出します（例: `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`）。保存ショットがなければライブ撮影にフォールバックします。今の画面を必ず撮りたいときは `--capture`、特定のファイルは `--image PATH` です。
 
 `otp` の既定は、届いたコードをフォーカス中の欄に入力（Shizuku/`rish`）し、振動もします。`--copy` は付けたときだけコピーします。待っているあいだに入力したいアプリへ切り替えて欄をフォーカスしておいてください。`--no-type` / `--no-vibrate` で無効化できます（`--no-copy` もありますが、コピーはもともとオフです）。`rish` が `PATH` にない（または入力に失敗した）ときは、コード表示と振動・コピーはそのまま行い、標準エラーに `rish not found; skipped typing (use --no-type to silence)` のような警告を出します。
+
+既定の出力にはメールアドレスを出さないので、画面収録してもアドレスは写りません。`--show-source` を付けると、最後に送信者の表示名とドメイン、件名を標準エラーへ出します（例: `(from Pokemon Center (pokemon.co.jp): 【ポケモンセンターオンライン】…)`）。自分のアカウントアドレスは出しません。アドレスを出す場合は `a***@example.com` のようにマスクします。
 
 `otp` は標準ではコードを標準出力に出し、待ち時間と処理時間を標準エラーに出します（端末のローカル時刻、`HH:MM:SS.mmm`）。`--quiet` を付けるとタイミング表示は出さず、コードだけが標準出力に出ます。`rish` がないときなどの警告は標準エラーに出ることがあります。例:
 

@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 from email.header import decode_header, make_header
 from email.message import Message
+from email.utils import parseaddr
 
 DEFAULT_HOST = "imap.gmail.com"
 
@@ -120,6 +121,48 @@ def subject_of(msg: Message) -> str:
     return ""
 
 
+def from_header_of(msg: Message) -> str:
+    value = msg.get("From")
+    if value is not None and str(value).strip():
+        return _decode_header_value(str(value))
+    raw = getattr(msg, "_raw_headers", None)
+    if not raw:
+        return ""
+    m = re.search(rb"(?im)^From:\s*((?:[^\r\n]|\r?\n[ \t])*)", raw)
+    if not m:
+        return ""
+    return _decode_header_value(m.group(1).decode("utf-8", "replace"))
+
+
+def mask_email(addr: str) -> str:
+    """Mask a local-part, e.g. alice@example.com -> a***@example.com."""
+    addr = (addr or "").strip()
+    if "@" not in addr:
+        return "***" if addr else ""
+    local, domain = addr.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+def format_sender(from_header: str, own_addresses: list[str] | None = None) -> str:
+    """Display name and domain for --show-source; never an unmasked address."""
+    name, addr = parseaddr(from_header or "")
+    name = _decode_header_value(name).strip().strip('"')
+    addr = addr.strip()
+    domain = addr.split("@", 1)[1] if "@" in addr else ""
+    own = {a.strip().lower() for a in (own_addresses or []) if a}
+    if name and domain:
+        return f"{name} ({domain})"
+    if name:
+        return name
+    if domain and addr.lower() in own:
+        return domain
+    if addr:
+        return mask_email(addr)
+    return "unknown"
+
+
 def body_text(msg: Message) -> str:
     plain, html = "", ""
     for part in (msg.walk() if msg.is_multipart() else [msg]):
@@ -169,6 +212,65 @@ def fetch_literals(data) -> list[bytes]:
     return parts
 
 
+_HEADER_DESC = re.compile(rb"BODY(?:\.PEEK)?\[HEADER|RFC822\.HEADER", re.I)
+_TEXT_DESC = re.compile(rb"BODY(?:\.PEEK)?\[TEXT|RFC822\.TEXT", re.I)
+_FULL_DESC = re.compile(rb"BODY(?:\.PEEK)?\[\]|RFC822(?!\.)", re.I)
+_HEADER_LINE = re.compile(
+    rb"(?im)^(Subject|From|To|Date|Message-ID|Content-Type|MIME-Version|Received|Return-Path):"
+)
+
+
+def looks_like_rfc822_headers(blob: bytes) -> bool:
+    start = (blob or b"").lstrip(b"\r\n")[:2048]
+    return bool(_HEADER_LINE.search(start))
+
+
+def header_and_text_from_fetch(data) -> tuple[bytes, bytes]:
+    """Pick HEADER vs TEXT literals by descriptor, not list order.
+
+    imaplib stores each FETCH literal as a (descriptor, payload) tuple.
+    Servers may return BODY[TEXT] before BODY[HEADER]; taking parts[0] as
+    the header then yields an empty Subject.
+    """
+    header: bytes | None = None
+    text: bytes | None = None
+    unlabeled: list[bytes] = []
+    for item in data or []:
+        if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray))):
+            continue
+        desc = item[0] if isinstance(item[0], (bytes, bytearray)) else b""
+        payload = bytes(item[1])
+        if _HEADER_DESC.search(desc):
+            header = payload
+        elif _TEXT_DESC.search(desc):
+            text = payload
+        elif _FULL_DESC.search(desc):
+            raw = payload
+            if b"\r\n\r\n" in raw:
+                h, _, t = raw.partition(b"\r\n\r\n")
+                return h + b"\r\n\r\n", t
+            if b"\n\n" in raw:
+                h, _, t = raw.partition(b"\n\n")
+                return h + b"\n\n", t
+            return raw, b""
+        else:
+            unlabeled.append(payload)
+    if header is None or text is None:
+        for payload in unlabeled:
+            if looks_like_rfc822_headers(payload):
+                if header is None:
+                    header = payload
+            elif text is None:
+                text = payload
+    if header is None and text is not None and looks_like_rfc822_headers(text):
+        header, text = text, b""
+    if header is None and unlabeled:
+        header = unlabeled[0]
+        if text is None and len(unlabeled) > 1:
+            text = unlabeled[1]
+    return header or b"", text or b""
+
+
 def message_from_header_and_text(header: bytes, text: bytes = b"") -> Message:
     raw_header = header
     if not header.endswith(b"\n\n") and not header.endswith(b"\r\n\r\n"):
@@ -187,11 +289,9 @@ def fetch_message(m: imaplib.IMAP4, uid: int) -> Message | None:
     typ, data = m.uid("FETCH", str(uid), FETCH_SPEC)
     if typ != "OK":
         return None
-    parts = fetch_literals(data)
-    if not parts:
+    header, text = header_and_text_from_fetch(data)
+    if not header and not text:
         return None
-    header = parts[0]
-    text = parts[1] if len(parts) > 1 else b""
     return message_from_header_and_text(header, text)
 
 

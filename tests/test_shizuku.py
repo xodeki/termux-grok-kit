@@ -228,5 +228,23 @@ class Base64Transfer(unittest.TestCase):
         self.assertIn(S.REMOTE_TMP, script)
 
 
+
+class TypeDigits(unittest.TestCase):
+    def test_type_digits_sends_one_input_text(self):
+        r = object.__new__(S.Rish)
+        cmds = []
+        r.run = lambda cmd: cmds.append(cmd) or ""
+        r.type_digits("838119")
+        self.assertEqual(cmds, ["input text 838119"])
+
+    def test_type_digits_rejects_non_digits(self):
+        r = object.__new__(S.Rish)
+        r.run = lambda cmd: (_ for _ in ()).throw(AssertionError("should not run"))
+        with self.assertRaises(ValueError):
+            r.type_digits("83 11")
+        with self.assertRaises(ValueError):
+            r.type_digits("abc")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,9 @@ class FakeRish:
     def type_digits(self, digits):
         self.typed.append(digits)
 
+    def close(self):
+        pass
+
 
 class BoomRish:
     def __enter__(self):
@@ -67,6 +70,7 @@ def _result(now=None):
         "code": CODE,
         "account": "user@example.com",
         "subject": "Your code",
+        "from_header": "Pokemon Center <alerts@pokemon.co.jp>",
         "received_at": ts,
         "date": "",
     }
@@ -149,6 +153,52 @@ class OtpTypeFallback(unittest.TestCase):
             elapsed = _try_type_digits(CODE)
         self.assertIsNotNone(elapsed)
         self.assertGreaterEqual(elapsed, 0)
+
+
+    def test_default_output_has_no_at(self):
+        rc, out, err, vibrate = _run_otp(available=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), CODE)
+        self.assertNotIn("(from ", err)
+        self.assertNotIn("@", out)
+        self.assertNotIn("@", err)
+
+    def test_show_source_prints_name_domain_and_subject_not_account(self):
+        rc, out, err, vibrate = _run_otp("--show-source", available=False)
+        self.assertEqual(rc, 0)
+        self.assertIn("(from Pokemon Center (pokemon.co.jp): Your code)", err)
+        self.assertNotIn("user@example.com", err)
+        self.assertNotIn("alerts@pokemon.co.jp", err)
+
+    def test_show_source_masks_bare_address(self):
+        args = parse("--show-source")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        res = _result()
+        res["from_header"] = "alerts@pokemon.co.jp"
+        from unittest.mock import patch
+        from contextlib import redirect_stderr, redirect_stdout
+        from types import SimpleNamespace
+        with patch("termux_grok.mail.load_accounts", return_value=[SimpleNamespace(user="user@example.com")]), \
+             patch("termux_grok.otp.wait_for_code", return_value=res), \
+             patch("termux_grok.otp.vibrate"), \
+             patch("termux_grok.shizuku.available", return_value=False):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = cmd_otp(args)
+        self.assertEqual(rc, 0)
+        err = stderr.getvalue()
+        self.assertIn("a***@pokemon.co.jp", err)
+        self.assertNotIn("alerts@pokemon.co.jp", err)
+        self.assertNotIn("user@example.com", err)
+
+    def test_prestarted_shell_is_used(self):
+        pre = FakeRish()
+        err = io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stderr(err):
+            elapsed = _try_type_digits(CODE, shell=pre)
+        self.assertIsNotNone(elapsed)
+        self.assertEqual(pre.typed, [CODE])
+        self.assertNotIn("skipped typing", err.getvalue())
 
 
 if __name__ == "__main__":

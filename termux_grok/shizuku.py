@@ -97,10 +97,14 @@ class Rish:
         self.run("input keyevent " + " ".join(str(c) for c in codes))
 
     def type_digits(self, digits: str) -> None:
-        """Type a numeric string (e.g. a one-time code) into the focused field."""
+        """Type a numeric string into the focused field in one shell command.
+
+        Digits only (already validated), so `input text` is safe and typically
+        faster than a list of keyevents.
+        """
         if not digits.isdigit():
             raise ValueError("digits only")
-        self.keyevents([KEYCODE_0 + int(c) for c in digits])
+        self.run(f"input text {digits}")
 
     def close(self) -> None:
         try:

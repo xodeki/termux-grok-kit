@@ -23,8 +23,9 @@ TEXT = b"Your verification code is 123456\r\n"
 
 
 class MockIMAPServer:
-    def __init__(self, idle_cap=True):
+    def __init__(self, idle_cap=True, text_first=False):
         self.idle_cap = idle_cap
+        self.text_first = text_first
         self.inject = threading.Event()
         self.uidnext = 1
         self.exists = 0
@@ -155,14 +156,24 @@ class MockIMAPServer:
                 uid_s = rest2.split()[0]
                 uid = int(uid_s)
                 self.fetches.append(uid)
-                payload = (
-                    f"* {self.exists or 1} FETCH (UID {uid} BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
-                    + HEADER
-                    + f" BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
-                    + TEXT
-                    + b")\r\n"
-                    + f"{tag} OK fetched\r\n".encode()
-                )
+                if self.text_first:
+                    payload = (
+                        f"* {self.exists or 1} FETCH (UID {uid} BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
+                        + TEXT
+                        + f" BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
+                        + HEADER
+                        + b")\r\n"
+                        + f"{tag} OK fetched\r\n".encode()
+                    )
+                else:
+                    payload = (
+                        f"* {self.exists or 1} FETCH (UID {uid} BODY[HEADER] {{{len(HEADER)}}}\r\n".encode()
+                        + HEADER
+                        + f" BODY[TEXT]<0> {{{len(TEXT)}}}\r\n".encode()
+                        + TEXT
+                        + b")\r\n"
+                        + f"{tag} OK fetched\r\n".encode()
+                    )
                 send(payload)
             elif verb == "LOGOUT":
                 send(b"* BYE\r\n")
@@ -242,6 +253,61 @@ class FetchHelpers(unittest.TestCase):
         self.assertNotIn("BODY.PEEK[]", mail.FETCH_SPEC.replace("BODY.PEEK[HEADER]", "").replace("BODY.PEEK[TEXT]<0.16384>", ""))
 
 
+
+    def test_two_literals_text_first_keeps_subject(self):
+        # Realistic imaplib UID FETCH data: TEXT literal arrives before HEADER.
+        subject = "【ポケモンセンターオンライン】認証コードのお知らせ"
+        enc = Header(subject, "utf-8").encode()
+        header = (
+            b"From: Pokemon Center <alerts@example.com>\r\n"
+            + f"Subject: {enc}\r\n".encode()
+            + b"Date: Sun, 06 Dec 2026 06:03:47 +0900\r\n\r\n"
+        )
+        text = b"Your verification code is 838119\r\n"
+        data = [
+            (b"1 (UID 1 BODY[TEXT]<0> {%d}" % len(text), text),
+            (b" BODY[HEADER] {%d}" % len(header), header),
+            b")",
+        ]
+        # The old parts[0]-is-header approach would treat the body as headers.
+        self.assertFalse(mail.looks_like_rfc822_headers(text))
+        h, t = mail.header_and_text_from_fetch(data)
+        self.assertEqual(h, header)
+        self.assertEqual(t, text)
+        msg = mail.message_from_header_and_text(h, t)
+        self.assertEqual(mail.subject_of(msg), subject)
+        self.assertEqual(mail.extract_code(mail.subject_of(msg), mail.body_text(msg)), "838119")
+
+    def test_header_fields_descriptor_text_first(self):
+        header = b"From: Shop <n@ex.com>\r\nSubject: code 111222\r\n\r\n"
+        text = b"hello\r\n"
+        data = [
+            (b"1 (UID 1 BODY[TEXT]<0> {%d}" % len(text), text),
+            (b" BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {%d}" % len(header), header),
+            b")",
+        ]
+        h, t = mail.header_and_text_from_fetch(data)
+        msg = mail.message_from_header_and_text(h, t)
+        self.assertEqual(mail.subject_of(msg), "code 111222")
+        self.assertEqual(t, text)
+
+    def test_format_sender_masks_and_hides_own_account(self):
+        self.assertEqual(mail.mask_email("alice@example.com"), "a***@example.com")
+        self.assertEqual(
+            mail.format_sender("Pokemon Center <alerts@pokemon.co.jp>"),
+            "Pokemon Center (pokemon.co.jp)",
+        )
+        self.assertNotIn("@", mail.format_sender("Pokemon Center <alerts@pokemon.co.jp>"))
+        self.assertEqual(mail.format_sender("alerts@pokemon.co.jp"), "a***@pokemon.co.jp")
+        self.assertEqual(
+            mail.format_sender("user@example.com", own_addresses=["user@example.com"]),
+            "example.com",
+        )
+        shown = mail.format_sender("Me <user@example.com>", own_addresses=["user@example.com"])
+        self.assertNotIn("user@example.com", shown)
+        self.assertIn("example.com", shown)
+
+
 class IdleAndFetch(unittest.TestCase):
     def _serve(self, idle_cap=True) -> MockIMAPServer:
         # correct greeting in _handle — monkeypatch first send by wrapping start
@@ -304,6 +370,28 @@ class IdleAndFetch(unittest.TestCase):
         self.assertFalse(mail.supports_idle(m))
         with self.assertRaises(mail.IdleUnsupported):
             mail.idle_wait(m, timeout=2.0)
+
+    def test_fetch_message_text_first_via_imaplib(self):
+        srv = MockIMAPServer(idle_cap=True, text_first=True)
+        srv.exists = 1
+        srv.uidnext = 2
+        srv.start()
+        self.addCleanup(srv.close)
+        time.sleep(0.05)
+        m = _connect(srv.port)
+        self.addCleanup(lambda: m.logout())
+        typ, data = m.uid("FETCH", "1", mail.FETCH_SPEC)
+        self.assertEqual(typ, "OK")
+        literals_desc = [item[0] for item in data if isinstance(item, tuple)]
+        self.assertTrue(any(b"BODY[TEXT]" in d for d in literals_desc), literals_desc)
+        self.assertTrue(any(b"BODY[HEADER]" in d for d in literals_desc), literals_desc)
+        # First literal must be TEXT in this server mode — the bug used parts[0] as header.
+        first_desc = literals_desc[0]
+        self.assertIn(b"BODY[TEXT]", first_desc)
+        msg = mail.fetch_message(m, 1)
+        self.assertIsNotNone(msg)
+        self.assertEqual(mail.subject_of(msg), "Your code 123456")
+        self.assertEqual(mail.extract_code(mail.subject_of(msg), mail.body_text(msg)), "123456")
 
     def test_warmup_missing_binary_is_silent(self):
         # Must not raise if termux-battery-status is absent (this Linux box).
