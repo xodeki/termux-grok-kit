@@ -11,6 +11,27 @@ from datetime import datetime
 from . import __version__
 
 
+
+def _try_type_digits(code: str) -> float | None:
+    """Type the code via rish. Return elapsed seconds on success, else None.
+
+    Missing or failing rish is a warning, not an error: the code has already
+    been printed, and vibrate/copy should still run.
+    """
+    from . import shizuku
+    if not shizuku.available():
+        print("rish not found; skipped typing (use --no-type to silence)", file=sys.stderr)
+        return None
+    t0 = time.time()
+    try:
+        with shizuku.Rish() as r:
+            r.type_digits(code)
+    except Exception as e:
+        print(f"rish failed; skipped typing (use --no-type to silence): {e}", file=sys.stderr)
+        return None
+    return time.time() - t0
+
+
 def cmd_otp(a) -> int:
     import threading
     import time
@@ -47,11 +68,7 @@ def cmd_otp(a) -> int:
         copy_thread = threading.Thread(target=_copy, daemon=True)
         copy_thread.start()
     if a.type:
-        from .shizuku import Rish
-        t0 = time.time()
-        with Rish() as r:
-            r.type_digits(res["code"])
-        type_s = time.time() - t0
+        type_s = _try_type_digits(res["code"])
     if a.vibrate:
         otp.vibrate()
     finished_at = time.time()  # does not wait for Termux:API clipboard
@@ -206,7 +223,7 @@ def cmd_ntp(a) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="termux_grok", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -215,9 +232,24 @@ def main(argv=None) -> int:
     o.add_argument("--accounts-file")
     o.add_argument("--only", help="substring filter on account address")
     o.add_argument("--timeout", type=float, default=300)
-    o.add_argument("--copy", action="store_true", help="copy to clipboard (termux-api)")
-    o.add_argument("--type", action="store_true", help="type digits into focused field via Shizuku/rish")
-    o.add_argument("--vibrate", action="store_true")
+    o.add_argument(
+        "--copy",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="copy to clipboard (termux-api); off by default",
+    )
+    o.add_argument(
+        "--type",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="type digits into the focused field via Shizuku/rish (default: on)",
+    )
+    o.add_argument(
+        "--vibrate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="vibrate when the code arrives (default: on)",
+    )
     o.add_argument("--quiet", action="store_true",
                    help="print only the code on stdout (no timing or status on stderr)")
     o.set_defaults(fn=cmd_otp)
@@ -240,8 +272,11 @@ def main(argv=None) -> int:
 
     n = sub.add_parser("ntp", help="show device clock offset against NTP")
     n.set_defaults(fn=cmd_ntp)
+    return p
 
-    a = p.parse_args(argv)
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
     try:
         return a.fn(a)
     except KeyboardInterrupt:

@@ -62,8 +62,9 @@ set -a && . ./.env && set +a
 ### Usage
 
 ```sh
-python -m termux_grok otp --copy --vibrate           # wait up to 5 min for an e-mailed code
-python -m termux_grok otp --type                     # ...and type the digits into the focused field via rish
+python -m termux_grok otp                            # wait, type into the focused field, vibrate
+python -m termux_grok otp --no-type --no-vibrate     # print only (no typing, no vibrate)
+python -m termux_grok otp --copy                     # also copy to the clipboard
 python -m termux_grok otp --quiet                    # print only the code (for piping)
 python -m termux_grok triage --dry-run               # see what would be sent to Grok
 python -m termux_grok triage --limit 10 --lang English
@@ -78,7 +79,9 @@ By default `screen` picks the newest `.png` under `/sdcard/Pictures/Screenshots`
 
 Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
 
-By default `otp` prints the code on stdout and a timing report on stderr (device-local clock, `HH:MM:SS.mmm`). `--quiet` suppresses the report so only the code is printed. Example (stderr + stdout):
+By default `otp` types the code into the focused field (Shizuku/`rish`) and vibrates when it arrives; `--copy` is off unless you pass `--copy`. Switch to the target app and focus the input field while waiting, so the digits land in the right place. `--no-type` and `--no-vibrate` turn those off; `--no-copy` is accepted but is already the default. If `rish` is not on `PATH` (or typing fails), the code is still printed, vibrate/copy still run, and a warning is written to stderr: `rish not found; skipped typing (use --no-type to silence)`.
+
+By default `otp` prints the code on stdout and a timing report on stderr (device-local clock, `HH:MM:SS.mmm`). `--quiet` suppresses the timing report so only the code is printed on stdout; warnings (for example a missing `rish`) may still go to stderr. Example (stderr + stdout):
 
 ```
 started 05:55:04.135
@@ -87,11 +90,11 @@ Waiting up to 300s for a one-time code on 1 account(s)...
 received 05:55:12.345 (waited 8.21s)
 mail 05:55:07.000 → received in 5.35s
 printed in 0.01s
-copied in 0.15s
+typed in 0.45s
 total 8.37s
 ```
 
-With `--type` the middle action line is `typed in 0.45s`. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script. For the fastest path into a focused field, use `--type` (Shizuku/`rish`), which is what the earlier Termux helper did.
+`typed in …` is shown only when typing actually succeeded. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script.
 
 Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only. If the message has a parseable `Date` header, `mail ... → received in ...` is that header versus when this tool saw the message. The `Date` field only has one-second precision, and delay inside the provider (Gmail etc.) is outside this tool's control — so that number is not the same as IMAP detection latency.
 
@@ -103,7 +106,7 @@ Detection uses a persistent IMAP connection per account: **IMAP IDLE** when the 
 python -m unittest discover -s tests -v
 ```
 
-The tests cover code extraction, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests cover code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -158,9 +161,10 @@ set -a && . ./.env && set +a
 ### 使い方
 
 ```sh
-python -m termux_grok otp --copy --vibrate
-python -m termux_grok otp --type            # rish でフォーカス中の欄に入力
-python -m termux_grok otp --quiet           # コードだけ標準出力へ（パイプ用）
+python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
+python -m termux_grok otp --no-type --no-vibrate     # 表示のみ（入力も振動もしない）
+python -m termux_grok otp --copy                     # クリップボードにもコピー
+python -m termux_grok otp --quiet                    # コードだけ標準出力へ（パイプ用）
 python -m termux_grok triage --dry-run      # Grokに送る内容を確認（API呼び出しなし）
 python -m termux_grok triage --limit 10
 python -m termux_grok screen --prompt "この画面の操作できる部分を教えて"          # 保存済みの最新ショット
@@ -172,7 +176,9 @@ python -m termux_grok ntp
 
 `screen` の既定は、`/sdcard/Pictures/Screenshots`、`/sdcard/DCIM/Screenshots`、または Termux の `~/storage/pictures|dcim/Screenshots`（`termux-setup-storage` 後）にある最新の `.png` です。確認の前に、標準エラーへファイル名と経過時間を出します（例: `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`）。保存ショットがなければライブ撮影にフォールバックします。今の画面を必ず撮りたいときは `--capture`、特定のファイルは `--image PATH` です。
 
-`otp` は標準ではコードを標準出力に出し、待ち時間と処理時間を標準エラーに出します（端末のローカル時刻、`HH:MM:SS.mmm`）。`--quiet` を付けるとコードのみです。例:
+`otp` の既定は、届いたコードをフォーカス中の欄に入力（Shizuku/`rish`）し、振動もします。`--copy` は付けたときだけコピーします。待っているあいだに入力したいアプリへ切り替えて欄をフォーカスしておいてください。`--no-type` / `--no-vibrate` で無効化できます（`--no-copy` もありますが、コピーはもともとオフです）。`rish` が `PATH` にない（または入力に失敗した）ときは、コード表示と振動・コピーはそのまま行い、標準エラーに `rish not found; skipped typing (use --no-type to silence)` のような警告を出します。
+
+`otp` は標準ではコードを標準出力に出し、待ち時間と処理時間を標準エラーに出します（端末のローカル時刻、`HH:MM:SS.mmm`）。`--quiet` を付けるとタイミング表示は出さず、コードだけが標準出力に出ます。`rish` がないときなどの警告は標準エラーに出ることがあります。例:
 
 ```
 started 05:55:04.135
@@ -181,11 +187,11 @@ Waiting up to 300s for a one-time code on 1 account(s)...
 received 05:55:12.345 (waited 8.21s)
 mail 05:55:07.000 → received in 5.35s
 printed in 0.01s
-copied in 0.15s
+typed in 0.45s
 total 8.37s
 ```
 
-`--type` のときは `typed in 0.45s` のように入力にかかった時間も出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。入力欄へすぐ入れたいときは、以前の Termux ヘルパーと同様に `--type`（Shizuku/`rish`）を使ってください。
+`typed in …` は入力に実際に成功したときだけ出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。
 
 起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。`mail ... → received in ...` はメールの `Date` ヘッダーと、このツールがメッセージを見た時刻の差です。`Date` は秒単位までしかなく、Gmail などの配送遅れはこちらでは制御できないので、IMAPの検知速度そのものではありません。
 
