@@ -1,11 +1,13 @@
 """IMAP helpers: read-only access to your own mailbox (Gmail app password, Yahoo Japan, ...).
 
-Credentials come from environment variables or a 0600 accounts file; nothing is stored in the repo.
+Credentials come from environment variables and/or a 0600 accounts file; nothing is stored in the repo.
 
-  GMAIL_ADDRESS / GMAIL_APP_PASSWORD     one account via env
+  GMAIL_ADDRESS / GMAIL_APP_PASSWORD     main account via env (always merged if set)
   IMAP_HOST                              default imap.gmail.com
-  --accounts-file FILE                   several accounts, one per line:  user@example.com:app-password
-                                         (optional 3rd field: user:pass:imap.host)
+  TERMUX_GROK_ACCOUNTS                   optional path to an accounts file
+  ~/.config/termux-grok/accounts         auto-used when present and no path was given
+  --accounts-file FILE                   explicit file (still merged with env)
+                                         one per line: user@example.com:app-password[:imap.host]
 """
 from __future__ import annotations
 
@@ -46,11 +48,17 @@ def accounts_from_env() -> list[Account]:
     return []
 
 
+DEFAULT_ACCOUNTS_FILE = "~/.config/termux-grok/accounts"
+
+
 def accounts_from_file(path: str) -> list[Account]:
     path = os.path.expanduser(path)
     mode = os.stat(path).st_mode
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(f"{path} is readable by others; run: chmod 600 {path}")
+        raise PermissionError(
+            f"accounts file {path} is readable by others "
+            f"(mode {stat.S_IMODE(mode):04o}). Run: chmod 600 {path}"
+        )
     out: list[Account] = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -65,11 +73,64 @@ def accounts_from_file(path: str) -> list[Account]:
     return out
 
 
+def resolve_accounts_file(accounts_file: str | None) -> tuple[str | None, bool]:
+    """Return (path, required).
+
+    required is True when the user pointed at a path explicitly (--accounts-file
+    or $TERMUX_GROK_ACCOUNTS), so a missing file is an error. The default
+    ~/.config/termux-grok/accounts is used only if that file exists.
+    """
+    if accounts_file:
+        return os.path.expanduser(accounts_file), True
+    env_path = os.environ.get("TERMUX_GROK_ACCOUNTS", "").strip()
+    if env_path:
+        return os.path.expanduser(env_path), True
+    default = os.path.expanduser(DEFAULT_ACCOUNTS_FILE)
+    if os.path.isfile(default):
+        return default, False
+    return None, False
+
+
+def merge_accounts(env_accts: list[Account], file_accts: list[Account]) -> list[Account]:
+    """Env accounts first, then file accounts. Dedupe by lowercase address; file wins."""
+    order: list[Account] = []
+    index: dict[str, int] = {}
+    for acct in env_accts + file_accts:
+        key = acct.user.strip().lower()
+        if not key:
+            continue
+        if key in index:
+            order[index[key]] = acct
+        else:
+            index[key] = len(order)
+            order.append(acct)
+    return order
+
+
 def load_accounts(accounts_file: str | None) -> list[Account]:
-    accts = accounts_from_file(accounts_file) if accounts_file else accounts_from_env()
+    """Load the env account (if set) plus accounts from a file, merged and deduped.
+
+    A plain `otp` run (no --accounts-file) uses $TERMUX_GROK_ACCOUNTS or
+    ~/.config/termux-grok/accounts when that file exists. Env is always merged
+    when GMAIL_ADDRESS / GMAIL_APP_PASSWORD are set. The env account stays
+    first so triage (which reads accounts[0]) keeps the same default mailbox.
+    """
+    env_accts = accounts_from_env()
+    path, required = resolve_accounts_file(accounts_file)
+    file_accts: list[Account] = []
+    if path:
+        if not os.path.isfile(path):
+            if required:
+                raise SystemExit(f"accounts file not found: {path}")
+        else:
+            file_accts = accounts_from_file(path)
+    accts = merge_accounts(env_accts, file_accts)
     if not accts:
-        raise SystemExit("No mail account configured. Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD "
-                         "(see .env.example) or pass --accounts-file.")
+        raise SystemExit(
+            "No mail account configured. Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD "
+            "(see .env.example) and/or create ~/.config/termux-grok/accounts "
+            "(chmod 600), one address:app-password[:imap.host] per line."
+        )
     return accts
 
 
@@ -136,7 +197,7 @@ def parse_search_uids(data) -> list[int]:
     return uids
 
 
-POLL_METHODS = ("noop", "search", "examine", "status")
+POLL_METHODS = ("noop", "examine", "status")
 
 
 def poll_uidnext(
@@ -149,7 +210,6 @@ def poll_uidnext(
 
     - noop (default): NOOP then STATUS UIDNEXT — matches the earlier Termux
       helper (otp_idle.py) on a persistent selected INBOX.
-    - search: UID SEARCH UID <since_uid>:* (since_uid is usually current UIDNEXT).
     - examine: re-EXAMINE the mailbox and read the fresh UIDNEXT.
     - status: STATUS UIDNEXT only (Gmail may serve a cached value).
     """
@@ -173,15 +233,7 @@ def poll_uidnext(
         if got is not None:
             return got
         return uidnext(m, box)
-    # search
-    start = since_uid if since_uid and since_uid > 0 else 1
-    typ, data = m.uid("SEARCH", "UID", f"{start}:*")
-    if typ != "OK":
-        raise RuntimeError("UID SEARCH failed")
-    uids = parse_search_uids(data)
-    if not uids:
-        return start
-    return max(uids) + 1
+    raise ValueError(f"unknown poll method {method}")
 
 
 def _decode_header_value(value: str) -> str:

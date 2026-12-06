@@ -38,10 +38,10 @@ class OtpFlagDefaults(unittest.TestCase):
         self.assertEqual(a.mode, "hybrid")
         self.assertEqual(a.mailbox, "INBOX")
         self.assertEqual(a.poll_method, "noop")
-        a = parse("--mode", "idle", "--mailbox", "[Gmail]/All Mail", "--poll-method", "search")
+        a = parse("--mode", "idle", "--mailbox", "[Gmail]/All Mail", "--poll-method", "examine")
         self.assertEqual(a.mode, "idle")
         self.assertEqual(a.mailbox, "[Gmail]/All Mail")
-        self.assertEqual(a.poll_method, "search")
+        self.assertEqual(a.poll_method, "examine")
 
     def test_explicit_type_and_vibrate_stay_on(self):
         a = parse("--type", "--vibrate")

@@ -577,18 +577,6 @@ class IdleAndFetch(unittest.TestCase):
         self.assertIsNone(res, "STATUS-only should not see a cached UIDNEXT")
         self.assertGreaterEqual(elapsed, 0.6)
 
-    def test_hybrid_search_detects_when_status_is_cached(self):
-        srv = self._serve()
-        srv.status_cached = True
-        self.addCleanup(srv.close)
-        time.sleep(0.05)
-        res, elapsed = self._hybrid(srv, "search")
-        self.assertIsNotNone(res)
-        self.assertEqual(res["code"], "123456")
-        self.assertEqual(res.get("detected_via"), "poll")
-        self.assertLess(elapsed, 2.0)
-        self.assertGreaterEqual(srv.search_calls, 1)
-
     def test_hybrid_examine_detects_when_status_is_cached(self):
         srv = self._serve()
         srv.status_cached = True

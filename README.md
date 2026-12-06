@@ -66,7 +66,6 @@ python -m termux_grok otp                            # wait, type into the focus
 python -m termux_grok otp --mode idle
 python -m termux_grok otp --mode poll --poll-method noop
 python -m termux_grok otp --poll-method status       # compare a slower STATUS-only poll
-python -m termux_grok otp --poll-method search
 python -m termux_grok otp --poll-method examine
 python -m termux_grok otp --mailbox "[Gmail]/All Mail"
 python -m termux_grok otp --no-type --no-vibrate     # print only (no typing, no vibrate)
@@ -84,7 +83,15 @@ python -m termux_grok ntp
 
 By default `screen` picks the newest `.png` under `/sdcard/Pictures/Screenshots`, `/sdcard/DCIM/Screenshots`, or Termux `~/storage/pictures|dcim/Screenshots` (after `termux-setup-storage`). It prints the file name and age on stderr first, for example `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`. If no saved screenshot is found, it falls back to a live Shizuku capture. Use `--capture` to skip the gallery and always capture the current screen, or `--image PATH` for a specific file.
 
-Several mailboxes: `--accounts-file ~/.config/termux-grok/accounts` (must be `chmod 600`), one per line `user@example.com:app-password[:imap.host]`.
+Several mailboxes: a plain `python -m termux_grok otp` watches **all** configured accounts at once — the main one from `.env` (`GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD`) plus any extras in `$TERMUX_GROK_ACCOUNTS` or, if that is unset, `~/.config/termux-grok/accounts` when the file exists. The file must be `chmod 600` (the tool refuses a world-readable file and tells you to run `chmod 600`). One account per line: `user@example.com:app-password[:imap.host]`. Env is always merged when set, including with an explicit `--accounts-file`. Duplicate addresses are merged (case-insensitive); the file entry wins. The env account stays first, so `triage` (which reads only the first mailbox) is unchanged. The startup line prints the count only, never addresses. `--only` still filters by a substring of the address.
+
+```sh
+mkdir -p ~/.config/termux-grok
+# one extra account per line; keep the file mode 600
+chmod 600 ~/.config/termux-grok/accounts
+python -m termux_grok otp          # env + file, e.g. "Waiting ... on 3 account(s)"
+python -m termux_grok otp --only example.com
+```
 
 By default `otp` types the code into the focused field (Shizuku/`rish`) and vibrates when it arrives; `--copy` is off unless you pass `--copy`. Switch to the target app and focus the input field while waiting, so the digits land in the right place. `--no-type` and `--no-vibrate` turn those off; `--no-copy` is accepted but is already the default. If `rish` is not on `PATH` (or typing fails), the code is still printed, vibrate/copy still run, and a warning is written to stderr: `rish not found; skipped typing (use --no-type to silence)`.
 
@@ -105,11 +112,13 @@ total 8.37s
 
 The breakdown line is in the device-local timezone. `mail` is the message `Date` header (when the sender composed it, 1-second precision). `gmail` is IMAP `INTERNALDATE` (when the message arrived in the mailbox, also 1-second precision). `(+Ns delivery)` is sender MTA → Gmail; **the client cannot shorten that**. `(+Ns detect)` is mailbox arrival → this tool noticing the new UID (IDLE / poll / fetch). Times are converted from the header timezone to the device clock.
 
+Measured on a real phone: delivery about 1 s, detect about 5.7 s (a Gmail-side floor; `noop` and `examine` were identical), print + type under 0.2 s.
+
 `typed in …` is shown only when typing actually succeeded. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script.
 
 Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only.
 
-Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second, already-**selected INBOX** connection polls every 0.5 s; whichever sees a new UID first wins. The detect line shows `via poll` or `via idle`. Gmail IDLE pushes are sometimes delayed by ~15 s. A bare `STATUS UIDNEXT` on the second connection can also lag (~5 s) because Gmail may serve a cached STATUS. The default **`--poll-method noop`** matches the earlier Termux helper (`otp_idle.py`): on a persistent selected INBOX it issues `NOOP` (which flushes new `EXISTS`) and then `STATUS UIDNEXT` every 0.5 s. Other methods for comparison: `search` (`UID SEARCH UID <uidnext>:*`), `examine` (re-EXAMINE the mailbox for a fresh UIDNEXT), and `status` (STATUS only). `--mode idle` uses only IDLE. `--mode poll` uses only the 0.5 s poll loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
+Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second, already-**selected INBOX** connection polls every 0.5 s; whichever sees a new UID first wins. The detect line shows `via poll` or `via idle`. Gmail IDLE pushes are sometimes delayed by ~15 s. A bare `STATUS UIDNEXT` on the second connection can also lag (~5 s) because Gmail may serve a cached STATUS. The default **`--poll-method noop`** matches the earlier Termux helper (`otp_idle.py`): on a persistent selected INBOX it issues `NOOP` (which flushes new `EXISTS`) and then `STATUS UIDNEXT` every 0.5 s. Other methods for comparison: `examine` (re-EXAMINE the mailbox for a fresh UIDNEXT) and `status` (STATUS only). `--mode idle` uses only IDLE. `--mode poll` uses only the 0.5 s poll loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
 
 ### Tests
 
@@ -176,7 +185,6 @@ python -m termux_grok otp                            # 待ち受け、フォー�
 python -m termux_grok otp --mode idle
 python -m termux_grok otp --mode poll --poll-method noop
 python -m termux_grok otp --poll-method status       # 比較用: STATUS のみ（遅くなることがある）
-python -m termux_grok otp --poll-method search
 python -m termux_grok otp --poll-method examine
 python -m termux_grok otp --mailbox "[Gmail]/All Mail"
 python -m termux_grok otp --no-type --no-vibrate     # 表示のみ（入力も振動もしない）
@@ -193,6 +201,15 @@ python -m termux_grok ntp
 ```
 
 `screen` の既定は、`/sdcard/Pictures/Screenshots`、`/sdcard/DCIM/Screenshots`、または Termux の `~/storage/pictures|dcim/Screenshots`（`termux-setup-storage` 後）にある最新の `.png` です。確認の前に、標準エラーへファイル名と経過時間を出します（例: `using latest screenshot: Screenshot_xxx.png (taken 3 min ago, 06:35:12)`）。保存ショットがなければライブ撮影にフォールバックします。今の画面を必ず撮りたいときは `--capture`、特定のファイルは `--image PATH` です。
+
+複数アカウント: フラグなしの `python -m termux_grok otp` で、`.env` のメインアカウント（`GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD`）と、`$TERMUX_GROK_ACCOUNTS` または（未設定なら）`~/.config/termux-grok/accounts` にある追加アカウントを**すべて同時に**見張ります。ファイルは必ず `chmod 600` にしてください（他者に読めると拒否し、そのコマンドを案内します）。1行1アカウントで `アドレス:アプリパスワード[:imap.host]`。`--accounts-file` を付けたときも env はマージします。同じアドレスは小文字で重複排除し、ファイル側が優先されます。env のアカウントは先頭のままなので、最初のメールボックスだけを見る `triage` の動きは変わりません。起動時の表示は件数だけです（アドレスは出しません）。`--only` でアドレスの一部を指定すると絞り込めます。
+
+```sh
+mkdir -p ~/.config/termux-grok
+chmod 600 ~/.config/termux-grok/accounts
+python -m termux_grok otp          # env + ファイル、例: "Waiting ... on 3 account(s)"
+python -m termux_grok otp --only example.com
+```
 
 `otp` の既定は、届いたコードをフォーカス中の欄に入力（Shizuku/`rish`）し、振動もします。`--copy` は付けたときだけコピーします。待っているあいだに入力したいアプリへ切り替えて欄をフォーカスしておいてください。`--no-type` / `--no-vibrate` で無効化できます（`--no-copy` もありますが、コピーはもともとオフです）。`rish` が `PATH` にない（または入力に失敗した）ときは、コード表示と振動・コピーはそのまま行い、標準エラーに `rish not found; skipped typing (use --no-type to silence)` のような警告を出します。
 
@@ -213,11 +230,13 @@ total 8.37s
 
 内訳は端末のローカル時区です。`mail` はメールの `Date` ヘッダー（送信側が書いた時刻、秒精度）、`gmail` は IMAP の `INTERNALDATE`（メールボックスに届いた時刻、同じく秒精度）です。`(+Ns delivery)` は送信側MTAからGmailまでの配送遅延で、**クライアント側では短くできません**。`(+Ns detect)` はメールボックス到着から、このツールが新しいUIDに気づくまでの時間です。ヘッダーの時区は端末時計に変換します。
 
+実機での目安: 配送は約1秒、検知は約5.7秒（Gmail側の下限で、`noop` と `examine` は同じ）、表示と入力は0.2秒未満です。
+
 `typed in …` は入力に実際に成功したときだけ出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。
 
 起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。
 
-検知の既定は **`--mode hybrid`** です。一方のIMAP接続は **IDLE** を維持し、もう一方は **INBOX を SELECT したまま** 0.5 秒ごとにポーリングします。先に新しいUIDを見た方が勝ち、内訳に `via poll` または `via idle` が出ます。Gmail の IDLE 通知は約15秒遅れることがあります。2本目の接続で `STATUS UIDNEXT` だけを叩くと、キャッシュされた値が返って約5秒遅れることもあります。既定の **`--poll-method noop`** は以前の Termux ヘルパー（`otp_idle.py`）と同じで、SELECT 済み INBOX に対して `NOOP`（新しい `EXISTS` を流す）のあと `STATUS UIDNEXT` を 0.5 秒ごとに送ります。比較用に `search`（`UID SEARCH UID <uidnext>:*`）、`examine`（mailbox を再 EXAMINE して新しい UIDNEXT を取る）、`status`（STATUS のみ）もあります。`--mode idle` は IDLE のみ、`--mode poll` は 0.5 秒ポーリングのみです。監視フォルダの既定は `INBOX` です（Gmail のタブ分類でも OTP は INBOX に届きます）。必要なら `--mailbox "[Gmail]/All Mail"` も使えます。新しいUIDだけを取得します（`INTERNALDATE` + ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
+検知の既定は **`--mode hybrid`** です。一方のIMAP接続は **IDLE** を維持し、もう一方は **INBOX を SELECT したまま** 0.5 秒ごとにポーリングします。先に新しいUIDを見た方が勝ち、内訳に `via poll` または `via idle` が出ます。Gmail の IDLE 通知は約15秒遅れることがあります。2本目の接続で `STATUS UIDNEXT` だけを叩くと、キャッシュされた値が返って約5秒遅れることもあります。既定の **`--poll-method noop`** は以前の Termux ヘルパー（`otp_idle.py`）と同じで、SELECT 済み INBOX に対して `NOOP`（新しい `EXISTS` を流す）のあと `STATUS UIDNEXT` を 0.5 秒ごとに送ります。比較用に `examine`（mailbox を再 EXAMINE して新しい UIDNEXT を取る）と `status`（STATUS のみ）もあります。`--mode idle` は IDLE のみ、`--mode poll` は 0.5 秒ポーリングのみです。監視フォルダの既定は `INBOX` です（Gmail のタブ分類でも OTP は INBOX に届きます）。必要なら `--mailbox "[Gmail]/All Mail"` も使えます。新しいUIDだけを取得します（`INTERNALDATE` + ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
 
 ### Grok API の使い方
 

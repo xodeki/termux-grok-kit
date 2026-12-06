@@ -227,7 +227,7 @@ def wait_for_code(
     mode: "hybrid" (IDLE + a second connection polling every 0.5s; first to
     see a new UID wins), "idle", or "poll".
     poll_method: "noop" (default, NOOP+STATUS on a selected INBOX, like the
-    earlier Termux helper), "search", "examine", or "status".
+    earlier Termux helper), "examine", or "status".
     opener(acct, mailbox) may be injected in tests; default is mail.connect.
     """
     STOP.clear()

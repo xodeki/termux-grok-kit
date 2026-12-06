@@ -290,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     o = sub.add_parser("otp", help="wait for an e-mailed one-time code (local only)")
-    o.add_argument("--accounts-file")
+    o.add_argument("--accounts-file", help="accounts file (default: $TERMUX_GROK_ACCOUNTS or ~/.config/termux-grok/accounts); always merged with env")
     o.add_argument("--only", help="substring filter on account address")
     o.add_argument("--timeout", type=float, default=300)
     o.add_argument(
@@ -331,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     o.add_argument(
         "--poll-method",
-        choices=("noop", "search", "examine", "status"),
+        choices=("noop", "examine", "status"),
         default="noop",
         help="poll connection method (default noop: NOOP+STATUS on selected INBOX)",
     )
