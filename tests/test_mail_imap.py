@@ -8,6 +8,7 @@ import time
 # regardless of the machine's timezone (GitHub runners are UTC).
 os.environ["TZ"] = "Asia/Tokyo"
 time.tzset()
+
 import imaplib
 import socket
 import threading
