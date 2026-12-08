@@ -1,6 +1,15 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
+import os
+import time
+
+# These tests compare clock strings in the user's device zone (Asia/Tokyo), so pin it
+# regardless of the machine's timezone (GitHub runners are UTC).
+os.environ["TZ"] = "Asia/Tokyo"
+time.tzset()
+
+
 from termux_grok.mail import extract_code
 from termux_grok.otp import format_hms, format_local_time, format_timing_report, mail_age_seconds
 from termux_grok.mail import parse_internaldate

@@ -1,10 +1,16 @@
 """IMAP IDLE / limited FETCH tests against a local mock server (no network mail)."""
 from __future__ import annotations
 
+import os
+import time
+
+# These tests compare clock strings in the user's device zone (Asia/Tokyo), so pin it
+# regardless of the machine's timezone (GitHub runners are UTC).
+os.environ["TZ"] = "Asia/Tokyo"
+time.tzset()
 import imaplib
 import socket
 import threading
-import time
 import unittest
 
 from termux_grok import mail
