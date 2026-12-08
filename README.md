@@ -1,5 +1,7 @@
 # termux-grok-kit
 
+[![CI](https://github.com/xodeki/termux-grok-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/xodeki/termux-grok-kit/actions/workflows/ci.yml)
+
 Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
 
 - **`screen do "<goal>"`** – a screenshot-driven phone agent powered by **Grok vision**: it looks at the screen, asks Grok for the next action as strict JSON, runs it with `input` through Shizuku/`rish`, and repeats. It stops and asks y/N before anything that submits, sends or buys. [Details below.](#headline-screen-do)
