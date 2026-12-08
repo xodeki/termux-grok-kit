@@ -457,3 +457,240 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Foreground(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(agent.parse_foreground(
+            "  mCurrentFocus=Window{a1 u0 com.termux/com.termux.app.TermuxActivity}"), "com.termux")
+        self.assertEqual(agent.parse_foreground(
+            "  mCurrentFocus=Window{9f u0 com.brave.browser/com.google.android.apps.chrome.Main}"),
+            "com.brave.browser")
+        self.assertEqual(agent.parse_foreground(
+            "  mFocusedApp=ActivityRecord{1 u0 com.brave.browser/.Main t42}"), "com.brave.browser")
+        self.assertIsNone(agent.parse_foreground("  mCurrentFocus=null"))
+        self.assertIsNone(agent.parse_foreground(""))
+
+    def test_is_termux(self):
+        self.assertTrue(agent.is_termux("com.termux"))
+        self.assertTrue(agent.is_termux("com.termux.api"))
+        self.assertFalse(agent.is_termux("com.brave.browser"))
+        self.assertFalse(agent.is_termux(None))
+
+    def test_foreground_app_errors_are_none(self):
+        def boom(cmd):
+            raise RuntimeError("rish died")
+        self.assertIsNone(agent.foreground_app(run=boom))
+        self.assertEqual(agent.foreground_app(
+            run=lambda c: "mCurrentFocus=Window{1 u0 com.termux/.TermuxActivity}"), "com.termux")
+
+
+class CountdownAndOpen(unittest.TestCase):
+    def test_countdown_counts_down(self):
+        logs, sleeps = [], []
+        agent.countdown(3, sleep=sleeps.append, log=logs.append)
+        self.assertEqual(sleeps, [1.0, 1.0, 1.0])
+        self.assertIn("  3...", logs)
+        self.assertIn("  1...", logs)
+
+    def test_countdown_zero_is_silent(self):
+        logs = []
+        agent.countdown(0, sleep=lambda s: None, log=logs.append)
+        self.assertEqual(logs, [])
+
+    def test_classify(self):
+        self.assertEqual(agent.classify_open_target("https://docs.google.com/forms/x"), "url")
+        self.assertEqual(agent.classify_open_target("HTTP://example.com"), "url")
+        self.assertEqual(agent.classify_open_target("com.brave.browser"), "package")
+        for bad in ["", "ftp://x", "not a package", "javascript:alert(1)", "-x"]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                agent.classify_open_target(bad)
+
+    def test_url_commands(self):
+        self.assertEqual(agent.open_commands("https://example.com/a?b=1"),
+                         ["am start -a android.intent.action.VIEW -d 'https://example.com/a?b=1'"])
+        self.assertEqual(agent.open_commands("https://example.com/", "com.brave.browser")[0],
+                         "am start -a android.intent.action.VIEW -d https://example.com/ -p com.brave.browser")
+
+    def test_url_is_shell_quoted(self):
+        cmd = agent.open_commands("https://example.com/?q=a;rm$IFS-rf")[0]
+        self.assertIn("'https://example.com/?q=a;rm$IFS-rf'", cmd)
+
+    def test_package_commands_and_browser_restriction(self):
+        cmds = agent.open_commands("com.brave.browser")
+        self.assertTrue(cmds[0].startswith("monkey -p com.brave.browser"))
+        with self.assertRaises(ValueError):
+            agent.open_commands("com.brave.browser", "com.android.chrome")
+        with self.assertRaises(ValueError):
+            agent.open_commands("https://example.com", "bad browser")
+
+    def test_open_target_uses_first_success(self):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            return "Events injected: 1"
+        used = agent.open_target("com.brave.browser", run=run)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("monkey", used)
+
+    def test_open_target_falls_back_to_am_start(self):
+        calls = []
+
+        def run(cmd):
+            calls.append(cmd)
+            if "monkey" in cmd:
+                return "** No activities found to run, monkey aborted."
+            return "Starting: Intent"
+        used = agent.open_target("com.brave.browser", run=run)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("am start", used)
+
+    def test_open_target_all_fail(self):
+        with self.assertRaises(RuntimeError):
+            agent.open_target("com.brave.browser", run=lambda c: "Error: Activity not started")
+
+
+class TermuxForegroundGuard(unittest.TestCase):
+    def go(self, replies, fg_seq, **kw):
+        client = FakeClient(replies)
+        ex = FakeExecutor()
+        logs, sleeps = [], []
+        fgs = list(fg_seq)
+        res = agent.run_agent(
+            "form", client=client, capture=lambda: make_png(), executor=ex,
+            confirm=lambda q: False, sleep=sleeps.append, log=logs.append,
+            foreground=lambda: fgs.pop(0) if len(fgs) > 1 else fgs[0], **kw,
+        )
+        return res, client, ex, logs, sleeps
+
+    def test_done_on_termux_screen_is_ignored_then_real_done(self):
+        res, client, ex, logs, sleeps = self.go(
+            [act(action="done", success=True, message="termux"),
+             act(action="done", success=True, message="form filled")],
+            ["com.termux", "com.brave.browser"],
+        )
+        self.assertEqual(res.status, "done")
+        self.assertEqual(res.message, "form filled")
+        self.assertTrue(any("Termux is in the foreground" in l for l in logs))
+        self.assertEqual(sleeps.count(3.0), 1)
+        self.assertIn("FOREGROUND APP (from the system): com.termux", client.calls[0][0])
+
+    def test_termux_stays_in_front_fails_instead_of_done(self):
+        res, *_ = self.go([act(action="done", success=True, message="x")] * 4, ["com.termux"])
+        self.assertEqual(res.status, "failed")
+        self.assertFalse(res.ok)
+        self.assertIn("Termux stayed", res.message)
+
+    def test_dry_run_with_termux_in_front(self):
+        res, client, ex, logs, sleeps = self.go(
+            [act(action="done", success=True)], ["com.termux"], dry_run=True)
+        self.assertEqual(ex.calls, [])
+        self.assertIn("Termux", res.message)
+
+    def test_brave_in_front_done_is_accepted(self):
+        res, *_ = self.go([act(action="done", success=True, message="ok")], ["com.brave.browser"])
+        self.assertEqual(res.status, "done")
+
+    def test_foreground_unknown_done_is_accepted(self):
+        res, *_ = self.go([act(action="done", success=True, message="ok")], [None])
+        self.assertEqual(res.status, "done")
+
+    def test_prompt_rule_about_termux(self):
+        self.assertIn("Termux terminal", agent.INSTRUCTIONS)
+        self.assertIn("never done", agent.INSTRUCTIONS)
+
+
+class ConfirmDialog(unittest.TestCase):
+    def test_dialog_yes_no_unavailable(self):
+        class R:
+            def __init__(self, out):
+                self.stdout = out
+        with patch("termux_grok.agent._termux_api", return_value=False):
+            self.assertIsNone(agent.dialog_confirm("q"))
+        with patch("termux_grok.agent._termux_api", return_value=True), \
+             patch("termux_grok.agent.subprocess.run", return_value=R('{"code": -1, "text": "yes"}')):
+            self.assertTrue(agent.dialog_confirm("q"))
+        with patch("termux_grok.agent._termux_api", return_value=True), \
+             patch("termux_grok.agent.subprocess.run", return_value=R('{"code": -2, "text": "no"}')):
+            self.assertFalse(agent.dialog_confirm("q"))
+        with patch("termux_grok.agent._termux_api", return_value=True), \
+             patch("termux_grok.agent.subprocess.run", return_value=R("garbage")):
+            self.assertIsNone(agent.dialog_confirm("q"))
+
+    def test_smart_confirm_uses_dialog_when_other_app_in_front(self):
+        with patch("termux_grok.agent.alert") as al, \
+             patch("termux_grok.agent.dialog_confirm", return_value=True) as dlg, \
+             patch("termux_grok.agent.tty_confirm") as tty:
+            self.assertTrue(agent.smart_confirm("Tap 送信?", foreground=lambda: "com.brave.browser"))
+        dlg.assert_called_once()
+        tty.assert_not_called()
+        al.assert_called_once()
+
+    def test_smart_confirm_uses_terminal_when_termux_in_front(self):
+        with patch("termux_grok.agent.alert"), \
+             patch("termux_grok.agent.dialog_confirm") as dlg, \
+             patch("termux_grok.agent.tty_confirm", return_value=False) as tty:
+            self.assertFalse(agent.smart_confirm("q", foreground=lambda: "com.termux"))
+        dlg.assert_not_called()
+        tty.assert_called_once()
+
+    def test_smart_confirm_falls_back_to_terminal_when_dialog_unavailable(self):
+        with patch("termux_grok.agent.alert"), \
+             patch("termux_grok.agent.dialog_confirm", return_value=None), \
+             patch("termux_grok.agent.tty_confirm", return_value=True) as tty:
+            self.assertTrue(agent.smart_confirm("q", foreground=lambda: "com.brave.browser"))
+        tty.assert_called_once()
+
+    def test_no_alert_flag(self):
+        with patch("termux_grok.agent.alert") as al, \
+             patch("termux_grok.agent.dialog_confirm", return_value=False):
+            agent.smart_confirm("q", foreground=lambda: "com.brave.browser", notify=False)
+        al.assert_not_called()
+
+
+class CliOpenWait(unittest.TestCase):
+    def parse(self, *args):
+        return build_parser().parse_args(["screen", "do", *args])
+
+    def test_flags(self):
+        a = self.parse("g")
+        self.assertIsNone(a.wait)
+        self.assertIsNone(a.open)
+        self.assertIsNone(a.browser)
+        a = self.parse("g", "--wait", "8", "--open", "https://example.com", "--browser", "com.brave.browser")
+        self.assertEqual((a.wait, a.open, a.browser), (8.0, "https://example.com", "com.brave.browser"))
+
+    def _run(self, *args, open_used="cmd"):
+        a = self.parse(*args, "--yes", "--no-profile", "--dry-run")
+        fake = FakeClient([act(action="tap", x=5, y=6, label="次へ")])
+        events = []
+        with patch("termux_grok.shizuku.available", return_value=True), \
+             patch("termux_grok.shizuku.screencap_png", side_effect=lambda: events.append("capture") or make_png()), \
+             patch("termux_grok.grok.GrokClient", return_value=fake), \
+             patch("termux_grok.agent.open_target", side_effect=lambda t, b=None: events.append(("open", t, b)) or open_used), \
+             patch("termux_grok.agent.countdown", side_effect=lambda s, **k: events.append(("countdown", s))), \
+             patch("termux_grok.agent.foreground_app", return_value=None):
+            rc = cmd_screen_do(a)
+        return rc, events
+
+    def test_default_countdown_is_5s(self):
+        rc, events = self._run("g")
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, [("countdown", 5.0), "capture"])
+
+    def test_open_runs_before_short_countdown_then_capture(self):
+        rc, events = self._run("g", "--open", "https://example.com", "--browser", "com.brave.browser")
+        self.assertEqual(events, [("open", "https://example.com", "com.brave.browser"),
+                                  ("countdown", agent.OPEN_SETTLE_WAIT), "capture"])
+
+    def test_explicit_wait_overrides(self):
+        rc, events = self._run("g", "--open", "https://example.com", "--wait", "0")
+        self.assertEqual(events[1], ("countdown", 0.0))
+        rc, events = self._run("g", "--wait", "9")
+        self.assertEqual(events[0], ("countdown", 9.0))
+
+    def test_bad_open_rejected(self):
+        a = self.parse("g", "--open", "ftp://x", "--yes", "--no-profile")
+        with self.assertRaises(ValueError):
+            cmd_screen_do(a)

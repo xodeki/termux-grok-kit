@@ -283,6 +283,12 @@ def cmd_screen_do(a) -> int:
     profile = None if a.no_profile else agent.load_profile(a.profile)
     if a.max_steps < 1:
         raise SystemExit("--max-steps must be at least 1")
+    if a.wait is not None and a.wait < 0:
+        raise SystemExit("--wait must be 0 or more")
+    if a.open:
+        agent.open_commands(a.open, a.browser)  # validate early
+    elif a.browser:
+        raise SystemExit("--browser needs --open URL")
     if not a.yes:
         extra = " and your local profile text" if profile else ""
         ans = input(
@@ -299,11 +305,21 @@ def cmd_screen_do(a) -> int:
         f"{', profile loaded' if profile else ''}; Ctrl-C to stop)",
         file=sys.stderr,
     )
+    if a.open:
+        used = agent.open_target(a.open, a.browser)
+        print(f"opened {a.open} ({used})", file=sys.stderr)
+    if a.wait is not None:
+        wait = a.wait
+    else:
+        wait = agent.OPEN_SETTLE_WAIT if a.open else agent.DEFAULT_WAIT
+    agent.countdown(wait)
     executor = None if a.dry_run else agent.RishExecutor()
     try:
         res = agent.run_agent(
             a.goal, client=client, capture=shizuku.screencap_png, executor=executor,
             profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
+            foreground=agent.foreground_app,
+            confirm=(lambda q: agent.smart_confirm(q, notify=not a.no_alert)),
         )
     finally:
         if executor is not None:
@@ -402,6 +418,15 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--delay", type=float, default=1.0, help="seconds to let the UI settle after each action (default 1.0)")
     d.add_argument("--profile", help="local profile file (default: $TERMUX_GROK_PROFILE or ~/.config/termux-grok/profile, chmod 600)")
     d.add_argument("--no-profile", action="store_true", help="do not read or send any profile file")
+    d.add_argument("--wait", type=float, default=None,
+                   help="countdown in seconds before the first screenshot so you can switch apps "
+                        "(default 5; 3 after --open; 0 disables)")
+    d.add_argument("--open", metavar="URL|PACKAGE",
+                   help="open an http(s) URL (e.g. a Google Form) or launch an app by package name first")
+    d.add_argument("--browser", metavar="PACKAGE",
+                   help="with --open URL: open it in this browser, e.g. com.brave.browser")
+    d.add_argument("--no-alert", action="store_true",
+                   help="do not notify/vibrate when a confirmation is needed")
     d.set_defaults(fn=cmd_screen_do)
 
     n = sub.add_parser("ntp", help="show device clock offset against NTP")

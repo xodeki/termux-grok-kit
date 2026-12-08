@@ -28,6 +28,7 @@ Safety design:
 from __future__ import annotations
 
 import json
+import shutil
 import os
 import re
 import shlex
@@ -86,6 +87,9 @@ Rules:
 - Return done with success=true as soon as the goal is reached (for a form: all fields are
   filled and the submit button is the only thing left; the user presses it themselves).
 - If nothing useful can be done, return done with success=false and explain briefly.
+- If the screenshot shows the Termux terminal (the app this command runs in: a text
+  console with a shell prompt) and not the app you are supposed to operate, the user
+  has not switched apps yet. Return {"action":"wait","seconds":3,...} and never done.
 """
 
 
@@ -253,12 +257,14 @@ def load_profile(path: str | None) -> str | None:
 
 def build_prompt(goal: str, width: int, height: int, step: int, max_steps: int,
                  history: list[str], profile: str | None, dry_run: bool = False,
-                 feedback: str | None = None) -> str:
+                 feedback: str | None = None, foreground: str | None = None) -> str:
     parts = [
         f"GOAL: {goal}",
         f"SCREEN SIZE: {width}x{height} pixels (x 0..{width - 1}, y 0..{height - 1})",
         f"STEP: {step} of at most {max_steps}",
     ]
+    if foreground:
+        parts.append(f"FOREGROUND APP (from the system): {foreground}")
     if profile:
         parts.append("USER PROFILE (local data; use only for matching form fields):\n" + profile)
     else:
@@ -357,29 +363,51 @@ def run_agent(
     confirm: Callable[[str], bool] = tty_confirm,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
+    foreground: Callable[[], str | None] | None = None,
 ) -> AgentResult:
-    """Run the screenshot -> Grok -> action loop. Never raises on bad model output."""
+    """Run the screenshot -> Grok -> action loop. Never raises on bad model output.
+
+    `foreground` (optional) returns the package of the app in front. If it is
+    Termux, a model answer of "done" is not trusted and is turned into a wait.
+    """
     log = log or (lambda s: print(s, file=sys.stderr, flush=True))
     history: list[str] = []
     last_key: tuple | None = None
     repeats = 0
     for step in range(1, max_steps + 1):
-        png = capture()
-        width, height = png_size(png)
-        action: Action | None = None
-        feedback = None
-        for attempt in range(2):
-            prompt = build_prompt(goal, width, height, step, max_steps, history, profile,
-                                  dry_run=dry_run, feedback=feedback)
-            reply = client.ask(prompt, images=[png], instructions=INSTRUCTIONS, max_output_tokens=400)
-            try:
-                action = parse_action(reply, width, height)
-                break
-            except ActionError as e:
-                feedback = str(e)
-                log(f"[{step}/{max_steps}] invalid reply from Grok: {e}")
-        if action is None:
-            return AgentResult("failed", step, "Grok did not return a valid action", history)
+        termux_waits = 0
+        while True:
+            png = capture()
+            fg = foreground() if foreground is not None else None
+            width, height = png_size(png)
+            action: Action | None = None
+            feedback = None
+            for attempt in range(2):
+                prompt = build_prompt(goal, width, height, step, max_steps, history, profile,
+                                      dry_run=dry_run, feedback=feedback, foreground=fg)
+                reply = client.ask(prompt, images=[png], instructions=INSTRUCTIONS, max_output_tokens=400)
+                try:
+                    action = parse_action(reply, width, height)
+                    break
+                except ActionError as e:
+                    feedback = str(e)
+                    log(f"[{step}/{max_steps}] invalid reply from Grok: {e}")
+            if action is None:
+                return AgentResult("failed", step, "Grok did not return a valid action", history)
+            if action.kind == "done" and is_termux(fg):
+                termux_waits += 1
+                log(f"[{step}/{max_steps}] warning: Termux is in the foreground ({fg}); "
+                    "ignoring Grok's \"done\" because the screenshot shows the terminal, not the target app.")
+                if termux_waits > MAX_TERMUX_WAITS:
+                    return AgentResult(
+                        "failed", step,
+                        "Termux stayed in the foreground; switch to the target app "
+                        "(use --open URL or --wait N) and run again", history)
+                if dry_run:
+                    return AgentResult("dry_run", step, "dry run: Termux is in the foreground", history)
+                sleep(3.0)
+                continue
+            break
 
         tag = f"[{step}/{max_steps}]"
         extra = f" — {action.reason}" if action.reason else ""
@@ -428,3 +456,161 @@ def _execute(action: Action, executor, sleep: Callable[[float], None]) -> None:
         executor.back()
     elif action.kind == "wait":
         sleep(action.seconds)
+
+
+# --------------------------------------------------------------------------
+# foreground app, countdown, launching apps, confirmations outside Termux
+# --------------------------------------------------------------------------
+
+DEFAULT_WAIT = 5.0        # countdown before the first capture when nothing else is given
+OPEN_SETTLE_WAIT = 3.0    # countdown after --open launched the target app
+TERMUX_PACKAGES = ("com.termux",)
+MAX_TERMUX_WAITS = 2      # ignored "done" answers while Termux is in front, per step
+
+_FOCUS_RE = re.compile(r"(?:mCurrentFocus|mFocusedApp)=[^\n]*?\s([A-Za-z][\w.]*)/([\w.$]+)")
+_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+
+
+def parse_foreground(text: str) -> str | None:
+    """Package name of the focused window from `dumpsys window` output, or None."""
+    m = _FOCUS_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def is_termux(package: str | None) -> bool:
+    return bool(package) and (package in TERMUX_PACKAGES or package.startswith("com.termux"))
+
+
+def foreground_app(run=None) -> str | None:
+    """Foreground package via `dumpsys window` through rish. None if it can't be read."""
+    if run is None:
+        from . import shizuku
+        run = shizuku.rish_output
+    try:
+        out = run("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+    except Exception:
+        return None
+    return parse_foreground(out if isinstance(out, str) else str(out))
+
+
+def countdown(seconds: float, *, sleep: Callable[[float], None] = time.sleep,
+              log: Callable[[str], None] | None = None, what: str = "first screenshot") -> None:
+    """Print an integer countdown so the user can switch to the target app."""
+    if seconds <= 0:
+        return
+    log = log or (lambda s: print(s, file=sys.stderr, flush=True))
+    whole = int(seconds)
+    frac = seconds - whole
+    log(f"{what} in {seconds:g}s. Switch to the app you want it to see (Ctrl-C to stop).")
+    for n in range(whole, 0, -1):
+        log(f"  {n}...")
+        sleep(1.0)
+    if frac > 0:
+        sleep(frac)
+
+
+def classify_open_target(target: str) -> str:
+    """'url' for http(s) URLs, 'package' for Android package names. Raises ValueError."""
+    t = (target or "").strip()
+    if re.match(r"^https?://", t, re.I):
+        return "url"
+    if _PKG_RE.match(t):
+        return "package"
+    raise ValueError(f"--open expects an http(s) URL or an Android package name, got {target!r}")
+
+
+def open_commands(target: str, browser: str | None = None) -> list[str]:
+    """Shell commands (tried in order) that bring `target` to the foreground."""
+    kind = classify_open_target(target)
+    target = target.strip()
+    if browser and not _PKG_RE.match(browser):
+        raise ValueError(f"--browser expects a package name, got {browser!r}")
+    if kind == "url":
+        cmd = f"am start -a android.intent.action.VIEW -d {shlex.quote(target)}"
+        if browser:
+            cmd += f" -p {shlex.quote(browser)}"
+        return [cmd]
+    if browser:
+        raise ValueError("--browser only applies when --open is a URL")
+    pkg = shlex.quote(target)
+    return [
+        f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1",
+        f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {pkg}",
+    ]
+
+
+def open_target(target: str, browser: str | None = None, run=None) -> str:
+    """Launch a URL or package. Uses rish when available, else termux-open-url for URLs.
+
+    Returns a short description of what was used. Raises RuntimeError if nothing worked.
+    """
+    cmds = open_commands(target, browser)
+    is_url = classify_open_target(target) == "url"
+    if run is None:
+        from . import shizuku
+        if shizuku.available():
+            run = shizuku.rish_output
+    if run is None:
+        if is_url and not browser and shutil.which("termux-open-url"):
+            subprocess.run(["termux-open-url", target.strip()], check=True, timeout=15)
+            return "termux-open-url"
+        raise RuntimeError("no launcher available (needs rish, or termux-open-url for URLs)")
+    last = ""
+    for cmd in cmds:
+        try:
+            last = run(cmd) or ""
+        except Exception as e:  # try the next command
+            last = str(e)
+            continue
+        if not re.search(r"error|exception|no activities found|monkey aborted", last, re.I):
+            return cmd
+    raise RuntimeError(f"could not open {target!r}: {last.strip()[:200]}")
+
+
+def _termux_api(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def alert(question: str) -> None:
+    """Best-effort notification + vibration so the user notices a pending confirmation."""
+    if _termux_api("termux-notification"):
+        try:
+            subprocess.run(["termux-notification", "--title", "termux-grok: confirmation needed",
+                            "--content", question[:200], "--priority", "high"],
+                           timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    if _termux_api("termux-vibrate"):
+        try:
+            subprocess.run(["termux-vibrate", "-d", "400"], timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
+def dialog_confirm(question: str) -> bool | None:
+    """Yes/No through a Termux:API dialog (visible over other apps). None if unavailable/failed."""
+    if not _termux_api("termux-dialog"):
+        return None
+    try:
+        r = subprocess.run(["termux-dialog", "confirm", "-t", "termux-grok", "-i", question[:300]],
+                           capture_output=True, text=True, timeout=300)
+        data = json.loads(r.stdout or "{}")
+    except Exception:
+        return None
+    if not isinstance(data, dict) or "text" not in data:
+        return None
+    return str(data.get("text", "")).strip().lower() == "yes"
+
+
+def smart_confirm(question: str, *, foreground: Callable[[], str | None] = foreground_app,
+                  notify: bool = True) -> bool:
+    """Confirm a risky tap. If Termux is not in front, use a Termux:API dialog; else terminal y/N."""
+    fg = foreground()
+    if notify:
+        alert(question)
+    if fg is None or not is_termux(fg):
+        ans = dialog_confirm(question)
+        if ans is not None:
+            return ans
+    return tty_confirm(question)

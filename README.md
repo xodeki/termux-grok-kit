@@ -21,6 +21,28 @@ python -m termux_grok screen do "抽選応募フォームに profile の情報�
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで"
 ```
 
+**Getting the right screen in front.** When you start `screen do` from Termux, **Termux itself is the foreground app**, so the first screenshot would show the terminal, not the form. Two options fix that:
+
+* `--open <url|package>` opens the target first: an `http(s)` URL is opened with `am start -a android.intent.action.VIEW -d <url>` through rish (falls back to `termux-open-url`); add `--browser com.brave.browser` to open it in Brave. A package name (e.g. `com.brave.browser`) is launched with `monkey -p <pkg> …` (falls back to `am start`).
+* A **countdown** runs before the first screenshot so you can switch apps: **5 s** by default, **3 s** after `--open`. Change it with `--wait N` (`--wait 0` disables it).
+
+The tool also asks the system which app is in front (`dumpsys window | grep mCurrentFocus`, through rish) at every capture. If Termux is in front and Grok answers `done`, the answer is ignored, a warning is printed, and the tool waits and looks again (it gives up with a failure after a few tries instead of reporting success). Grok is also told in its instructions to answer `wait`, never `done`, when the screen is the Termux terminal.
+
+```sh
+# Google Form in Brave: open it, wait 3 s, plan only (safe first test)
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
+  --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
+
+# same, but actually operate (still stops before 送信/応募 and asks y/N)
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
+  --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser
+
+# switch apps by hand: 10 s countdown, no --open
+python -m termux_grok screen do "この画面のフォームを入力して。送信は押さないで" --wait 10
+```
+
+**Confirmations while another app is in front.** A terminal `y/N` is useless if you are looking at Brave. When a submit-like tap needs your OK and Termux is not in front, the CLI shows a **Termux:API dialog** (`termux-dialog confirm`) on top of the other app, and sends a notification and a short vibration (`termux-notification`, `termux-vibrate`; `--no-alert` turns those off). If Termux:API is not installed, or Termux is in front, it falls back to the terminal `y/N`.
+
 `screen do` is a **screenshot-driven agent loop**. It works **one step at a time from still screenshots – it is not real-time video**; each step takes a few seconds (screenshot + one Grok call + one `input` command).
 
 ```mermaid
@@ -122,6 +144,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 
 ```sh
 python -m termux_grok screen do "<goal>" --dry-run   # plan the next action only (safe first test)
+python -m termux_grok screen do "<goal>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
+python -m termux_grok screen do "<goal>" --wait 10    # 10 s countdown to switch apps by hand
 python -m termux_grok screen do "<goal>" --max-steps 10 --delay 1.5
 python -m termux_grok screen do "<goal>" --yes       # skip the privacy notice only; submit confirmations stay
 python -m termux_grok otp                            # wait, type into the focused field, vibrate
@@ -244,6 +268,28 @@ python -m termux_grok screen do "抽選応募フォームに profile の情報�
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで"
 ```
 
+**正しい画面を前面にする。** Termux から `screen do` を起動すると、**前面にあるのは Termux 自身**なので、最初のスクリーンショットはフォームではなくターミナルになります。次の2つで解決します。
+
+- `--open <URL|パッケージ名>` で先に対象を開きます。`http(s)` の URL は rish 経由の `am start -a android.intent.action.VIEW -d <url>` で開き（使えなければ `termux-open-url`）、`--browser com.brave.browser` を付けると Brave で開きます。パッケージ名（例 `com.brave.browser`）は `monkey -p <pkg> …` で起動します（失敗時は `am start`）。
+- 最初のスクリーンショットの前に**カウントダウン**があり、その間にアプリを切り替えられます。既定は **5秒**、`--open` のあとは **3秒**。`--wait N` で変更できます（`--wait 0` で無効）。
+
+さらに、撮影のたびに rish 経由で `dumpsys window | grep mCurrentFocus` を実行し、前面のアプリを確認します。Termux が前面なのに Grok が `done` と答えた場合、その答えは無視して警告を出し、少し待って撮り直します（数回続くと、成功ではなく失敗として終了します）。Grok への指示にも「画面が Termux のターミナルなら `done` ではなく `wait` を返す」と書いてあります。
+
+```sh
+# Brave で Google フォームを開く: 開く → 3秒待つ → 計画だけ表示（安全な初回テスト）
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
+  --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
+
+# 同じことを実際に操作（送信/応募の手前では y/N で止まる）
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
+  --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser
+
+# 手動でアプリを切り替える: 10秒カウントダウン（--open なし）
+python -m termux_grok screen do "この画面のフォームを入力して。送信は押さないで" --wait 10
+```
+
+**他のアプリが前面のときの確認。** Brave を見ているときにターミナルの `y/N` は使えません。送信系のタップに確認が必要で Termux が前面でないときは、**Termux:API のダイアログ**（`termux-dialog confirm`）を他のアプリの上に表示し、通知と短い振動も送ります（`termux-notification`、`termux-vibrate`。`--no-alert` で無効）。Termux:API がない場合や Termux が前面の場合は、ターミナルの `y/N` になります。
+
 `screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを1ステップずつ見て動くもので、リアルタイム動画ではありません**。1ステップは、撮影 + Grok 1回 + `input` 1回で数秒かかります。
 
 流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作を1つ → `rish` の `input` で実行 → 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
@@ -298,6 +344,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 
 ```sh
 python -m termux_grok screen do "<指示>" --dry-run   # 次の操作を表示するだけ（安全な初回テスト）
+python -m termux_grok screen do "<指示>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
+python -m termux_grok screen do "<指示>" --wait 10    # 手動でアプリを切り替えるための10秒カウントダウン
 python -m termux_grok screen do "<指示>" --max-steps 10 --delay 1.5
 python -m termux_grok screen do "<指示>" --yes       # プライバシー確認のみ省略。送信の確認は残る
 python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
