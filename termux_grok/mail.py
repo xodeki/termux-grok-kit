@@ -208,8 +208,8 @@ def poll_uidnext(
 ) -> int:
     """Look for a new UIDNEXT using one poll method on a selected mailbox.
 
-    - noop (default): NOOP then STATUS UIDNEXT — matches the earlier Termux
-      helper (otp_idle.py) on a persistent selected INBOX.
+    - noop (default): NOOP then STATUS UIDNEXT — a classic polling loop
+      on a persistent selected INBOX.
     - examine: re-EXAMINE the mailbox and read the fresh UIDNEXT.
     - status: STATUS UIDNEXT only (Gmail may serve a cached value).
     """

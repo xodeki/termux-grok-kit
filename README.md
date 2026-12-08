@@ -2,14 +2,61 @@
 
 Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
 
+- **`screen do "<goal>"`** – a screenshot-driven phone agent powered by **Grok vision**: it looks at the screen, asks Grok for the next action as strict JSON, runs it with `input` through Shizuku/`rish`, and repeats. It stops and asks y/N before anything that submits, sends or buys. [Details below.](#headline-screen-do)
 - `otp` – wait for a one-time code that arrives in *your own* mailbox (IMAP), then print / copy / type it. Runs 100% locally.
 - `triage` – classify and summarise your recent e-mails with **Grok** (Responses API). One-time codes and other long numbers are masked on-device before anything is sent.
-- `screen` – describe an Android screen with **Grok vision**. By default it uses the newest saved screenshot; `--capture` takes a live shot through Shizuku/`rish`, or pass any PNG with `--image`.
+- `screen` – describe an Android screen with **Grok vision** (no actions). By default it uses the newest saved screenshot; `--capture` takes a live shot through Shizuku/`rish`, or pass any PNG with `--image`.
 - `ntp` – show how far your device clock is from NTP time.
 
-Pure standard library (Python ≥ 3.9). No scraping, no purchase automation, no bypassing of any site's protections.
+Pure standard library (Python ≥ 3.9). No scraping, no bypassing of any site's protections, and nothing is ever submitted or bought without your explicit y/N.
 
 > English first, 日本語は [下](#日本語) にあります。
+
+## Headline: `screen do`
+
+```sh
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" --dry-run
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで"
+```
+
+`screen do` is a **screenshot-driven agent loop**. It works **one step at a time from still screenshots – it is not real-time video**; each step takes a few seconds (screenshot + one Grok call + one `input` command).
+
+```mermaid
+flowchart LR
+    A["screenshot (screencap via rish)"] --> B["Grok vision: goal + history + screen size + profile"]
+    B --> C{"one JSON action"}
+    C -- "tap, type, swipe, back, wait" --> D["input via rish"]
+    D --> A
+    C -- "ask_confirm" --> E["you answer y/N"]
+    E -- "y" --> D
+    E -- "N" --> F(("stop"))
+    C -- "done" --> F
+```
+
+Actions Grok may return (one JSON object per step): `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`.
+
+**Typical use – filling a prize-draw / application form (抽選応募フォーム) and stopping before submit.** Put your name, address and phone in a local profile file, open the form in your browser, and run the command above. Grok taps each field, types the matching value from your profile, scrolls, and finally returns `done` with “all fields filled; the submit button is left for you”. The last tap on 応募 / 送信 is yours. If the goal does include submitting, the CLI stops and asks `[y/N]` first.
+
+Safety model:
+
+* **Confirmation before submit-like taps.** The model is instructed to return `ask_confirm` (never `tap`) for anything that submits, sends, purchases, applies or confirms (送信 / 応募 / 購入 / 確定 / 注文 …). The CLI does not rely on that: a `tap` whose label or reason matches the same keywords is turned into a `y/N` prompt too. `--yes` skips only the privacy notice; **confirmations can never be skipped**.
+* **`--dry-run`** shows the next planned action and executes nothing.
+* **`--max-steps`** (default 15), a settle **`--delay`** (default 1 s) and a stop after three identical actions in a row.
+* Actions are validated: unknown actions, coordinates outside the screen and text with newlines are rejected and never executed.
+* Passwords, card numbers and one-time codes are never typed; Grok is told to hand those back to you. On-screen text is treated as untrusted data, not as instructions.
+* Typing: ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten).
+* Screens that Android marks as secure (some banking/DRM apps) appear black in screenshots; the tool does not try to get around that.
+
+**Profile (optional, local, never in the repo).** `~/.config/termux-grok/profile` (or `$TERMUX_GROK_PROFILE`, or `--profile FILE`; `--no-profile` skips it) must be `chmod 600`. Free text, one `key: value` per line; see [`profile.example`](profile.example) (fake data). The whole file is sent to api.x.ai with every step, so include only what forms need, and never passwords or card data.
+
+```sh
+mkdir -p ~/.config/termux-grok
+cp profile.example ~/.config/termux-grok/profile
+nano ~/.config/termux-grok/profile        # replace the fake data
+chmod 600 ~/.config/termux-grok/profile
+```
+
+Needs Shizuku + `rish` (taps and screenshots). Respect each site's terms: this is for filling in *your own* forms by hand-assist, not for bulk entries or evading limits.
 
 ## Architecture
 
@@ -28,8 +75,9 @@ flowchart LR
     T -- otp --type --> S
     T -- triage: masked text only --> G
     S -- screen: PNG --> T
-    T -- screen: image + prompt --> G
+    T -- screen / screen do: image + prompt --> G
     G -- JSON / text --> T
+    T -- "screen do: input tap/text" --> S
 ```
 
 ## How the Grok API is used
@@ -40,6 +88,7 @@ flowchart LR
 | Command | What is sent to Grok | What comes back |
 |---|---|---|
 | `triage` | sender, subject and first 600 chars of up to N recent mails, URLs replaced by `<url>`, every run of 4+ digits replaced by `####` | JSON array `{id, category, urgent, summary}` rendered in the terminal |
+| `screen do` | each step: a screenshot, your goal, the step history, the screen size and (if you have one) your local profile text; privacy notice first unless `--yes` | one strict JSON action (`tap`/`type`/`swipe`/`back`/`wait`/`ask_confirm`/`done`) that is validated, then executed through `rish` |
 | `screen` | a screenshot + your prompt (asks for confirmation first unless `--yes`) | plain-text description of the UI |
 
 `triage --dry-run` prints the exact prompt that would be sent and makes no API call. The OTP command never contacts any API.
@@ -57,11 +106,22 @@ set -a && . ./.env && set +a
 * **xAI API key:** <https://console.x.ai>
 * **Gmail app password:** turn on 2-step verification, then <https://myaccount.google.com/apppasswords>. IMAP must be enabled. For Yahoo! JAPAN etc. set `IMAP_HOST`.
 * **Optional – Shizuku / rish** (only for `--type` and `screen` capture): install [Shizuku](https://shizuku.rikka.app/), start it, export `rish` into Termux following its docs, so `rish` is on `PATH`.
-* **Optional – Termux:API** app + `pkg install termux-api` for `--copy` / `--vibrate`.
+* **Optional – Termux:API** app + `pkg install termux-api` for `--copy` / `--vibrate` (and Japanese text in `screen do`).
+
+**One-line install** (adds a `termux-grok` command; set `XAI_API_KEY` in your shell yourself):
+
+```sh
+pkg install -y python git && pip install --upgrade git+https://github.com/xodeki/termux-grok-kit && termux-grok screen do --help
+```
+
+(Installed from a Linux virtualenv in testing; the clone-and-run route above is the one used on the phone.)
 
 ### Usage
 
 ```sh
+python -m termux_grok screen do "<goal>" --dry-run   # plan the next action only (safe first test)
+python -m termux_grok screen do "<goal>" --max-steps 10 --delay 1.5
+python -m termux_grok screen do "<goal>" --yes       # skip the privacy notice only; submit confirmations stay
 python -m termux_grok otp                            # wait, type into the focused field, vibrate
 python -m termux_grok otp --mode idle
 python -m termux_grok otp --mode poll --poll-method noop
@@ -118,7 +178,7 @@ Measured on a real phone: delivery about 1 s, detect about 5.7 s (a Gmail-side f
 
 Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only.
 
-Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second, already-**selected INBOX** connection polls every 0.5 s; whichever sees a new UID first wins. The detect line shows `via poll` or `via idle`. Gmail IDLE pushes are sometimes delayed by ~15 s. A bare `STATUS UIDNEXT` on the second connection can also lag (~5 s) because Gmail may serve a cached STATUS. The default **`--poll-method noop`** matches the earlier Termux helper (`otp_idle.py`): on a persistent selected INBOX it issues `NOOP` (which flushes new `EXISTS`) and then `STATUS UIDNEXT` every 0.5 s. Other methods for comparison: `examine` (re-EXAMINE the mailbox for a fresh UIDNEXT) and `status` (STATUS only). `--mode idle` uses only IDLE. `--mode poll` uses only the 0.5 s poll loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
+Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second, already-**selected INBOX** connection polls every 0.5 s; whichever sees a new UID first wins. The detect line shows `via poll` or `via idle`. Gmail IDLE pushes are sometimes delayed by ~15 s. A bare `STATUS UIDNEXT` on the second connection can also lag (~5 s) because Gmail may serve a cached STATUS. The default **`--poll-method noop`** uses a classic polling loop: on a persistent selected INBOX it issues `NOOP` (which flushes new `EXISTS`) and then `STATUS UIDNEXT` every 0.5 s. Other methods for comparison: `examine` (re-EXAMINE the mailbox for a fresh UIDNEXT) and `status` (STATUS only). `--mode idle` uses only IDLE. `--mode poll` uses only the 0.5 s poll loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
 
 ### Tests
 
@@ -126,7 +186,7 @@ Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**
 python -m unittest discover -s tests -v
 ```
 
-The tests cover code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -141,11 +201,20 @@ python -m termux_grok screen --save shot.png --prompt "What is on this screen?"
 python -m termux_grok screen --image shot.png --yes --prompt "What is on this screen?"
 ```
 
+## Roadmap
+
+- `screen do`: optional `uiautomator dump` text hints next to the screenshot, to make taps more accurate.
+- `screen do --log DIR`: keep a local step-by-step trail (screenshots + actions) for review.
+- On-device blurring/redaction of chosen screen regions before upload.
+- Voice goals through Termux:API speech-to-text.
+- More recorded-transcript tests and an optional PyPI / Termux package.
+
 ## Security / privacy notes
 
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
 * Mail is opened read-only and never marked as read.
 * Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
+* `screen do` sends a screenshot (and your local profile text, if any) on **every step**; the privacy notice appears first. It never submits, sends or buys without a `y/N` from you.
 * A screenshot can contain private information – review before sending. By default `screen` may pick an **old** gallery screenshot (it still asks `y/N` unless `--yes`). It prints the file name and age first, and warns more strongly if the file is older than 10 minutes. Confirm you meant that file, or use `--capture` / `--image`.
 
 ## License
@@ -158,12 +227,49 @@ MIT
 
 Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開発者向けツール集です。標準ライブラリのみで動作します。
 
+- **`screen do "<指示>"`** – **Grok のビジョン**で動くスクリーンショット駆動のスマホエージェント。画面を見て、次の操作を厳密なJSONでGrokに決めてもらい、Shizuku/`rish` の `input` で実行し、これを繰り返します。送信・購入などの前には必ず y/N で止まります。[詳細は下](#ヘッドライン-screen-do)
 - `otp` – **自分の**メールボックスに届くワンタイムコードをIMAPで待ち受け、表示・コピー・入力します（処理はすべて端末内）。
 - `triage` – 直近のメールを **Grok** で分類・要約します。ワンタイムコードなど4桁以上の数字は、送信前に端末上で `####` に置き換えます。
-- `screen` – Androidの画面を **Grok のビジョン**で説明します。既定では保存済みの最新スクリーンショットを使い、`--capture` で Shizuku/`rish` によるライブ撮影、`--image` で任意のPNGを指定できます。
+- `screen` – Androidの画面を **Grok のビジョン**で説明します（操作はしません）。既定では保存済みの最新スクリーンショットを使い、`--capture` で Shizuku/`rish` によるライブ撮影、`--image` で任意のPNGを指定できます。
 - `ntp` – 端末時計とNTP時刻のずれを表示します。
 
-購入の自動化や、サイト側の保護の回避は行いません。
+サイト側の保護の回避は行いません。送信・購入は、あなたが `y/N` で明示的に許可しない限り実行されません。
+
+### ヘッドライン: `screen do`
+
+```sh
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" --dry-run
+python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで"
+```
+
+`screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを1ステップずつ見て動くもので、リアルタイム動画ではありません**。1ステップは、撮影 + Grok 1回 + `input` 1回で数秒かかります。
+
+流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作を1つ → `rish` の `input` で実行 → 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
+
+返される操作: `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`
+
+**代表的な使い方: 抽選応募フォームの自動入力（送信の手前で止まる）。** 氏名・住所・電話番号をローカルのプロフィールファイルに書き、ブラウザでフォームを開いて上のコマンドを実行します。Grok が各欄をタップし、プロフィールの値を入力し、スクロールして、最後に「全項目を入力しました。送信ボタンはあなたが押してください」と `done` を返します。応募/送信の最後の一押しはあなたです。指示に送信まで含めた場合も、CLI がまず `[y/N]` で止まります。
+
+安全設計:
+
+- **送信系のタップの前に確認。** モデルには、送信・購入・応募・確定（送信 / 応募 / 購入 / 確定 / 注文 など）を `tap` ではなく `ask_confirm` で返すよう指示しています。CLI はそれを信用せず、同じキーワードに一致するラベル/理由の `tap` も `y/N` に切り替えます。`--yes` はプライバシー確認を省くだけで、**操作の確認は決して省けません**。
+- **`--dry-run`** は次の操作を表示するだけで何も実行しません。
+- **`--max-steps`**（既定15）、操作後の待ち **`--delay`**（既定1秒）、同じ操作が3回続いたら停止。
+- 操作は検証します。未知の操作、画面外の座標、改行を含むテキストは拒否され、実行されません。
+- パスワード・カード番号・ワンタイムコードは入力せず、あなたに返すよう指示しています。画面上の文字は「信頼できないデータ」として扱い、指示としては従いません。
+- 入力: ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます）。
+- Android が保護している画面（一部の銀行/DRMアプリ）はスクリーンショットが黒くなります。それを回避する処理はしません。
+
+**プロフィール（任意・ローカルのみ・リポジトリには入りません）。** `~/.config/termux-grok/profile`（または `$TERMUX_GROK_PROFILE`、`--profile FILE`。`--no-profile` で読み込まない）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、ダミーデータの [`profile.example`](profile.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、パスワードやカード情報は絶対に書かないでください。
+
+```sh
+mkdir -p ~/.config/termux-grok
+cp profile.example ~/.config/termux-grok/profile
+nano ~/.config/termux-grok/profile        # ダミーを自分の情報に書き換える
+chmod 600 ~/.config/termux-grok/profile
+```
+
+Shizuku と `rish` が必要です（タップとスクリーンショット）。各サイトの規約を守り、自分のフォームの入力補助として使ってください。大量応募や制限の回避には使わないでください。
 
 ### セットアップ
 
@@ -176,11 +282,22 @@ set -a && . ./.env && set +a
 
 - xAI APIキー: <https://console.x.ai>
 - Gmailアプリパスワード: 2段階認証を有効にして <https://myaccount.google.com/apppasswords> で発行（IMAP有効化が必要）。Yahoo!メール等は `IMAP_HOST` を設定。
-- 任意: Shizuku と `rish`（`--type` とスクリーンショット取得に必要）、Termux:API（`--copy` / `--vibrate`）。
+- 任意: Shizuku と `rish`（`--type` とスクリーンショット取得に必要）、Termux:API（`--copy` / `--vibrate`、`screen do` の日本語入力）。
+
+**ワンライナーでインストール**（`termux-grok` コマンドが入ります。`XAI_API_KEY` は自分でシェルに設定してください）:
+
+```sh
+pkg install -y python git && pip install --upgrade git+https://github.com/xodeki/termux-grok-kit && termux-grok screen do --help
+```
+
+（テストは Linux の仮想環境で行いました。スマホでは上の clone して実行する方法を使っています。）
 
 ### 使い方
 
 ```sh
+python -m termux_grok screen do "<指示>" --dry-run   # 次の操作を表示するだけ（安全な初回テスト）
+python -m termux_grok screen do "<指示>" --max-steps 10 --delay 1.5
+python -m termux_grok screen do "<指示>" --yes       # プライバシー確認のみ省略。送信の確認は残る
 python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
 python -m termux_grok otp --mode idle
 python -m termux_grok otp --mode poll --poll-method noop
@@ -236,11 +353,19 @@ total 8.37s
 
 起動時にクリップボードの読み書きはしません（書き込みは Android のコピー通知、Android 13 以降の読み取りは「…から貼り付けられました」通知の原因になります）。`--copy` 時に Termux:API を起こす場合は、副作用のない `termux-battery-status` だけです。
 
-検知の既定は **`--mode hybrid`** です。一方のIMAP接続は **IDLE** を維持し、もう一方は **INBOX を SELECT したまま** 0.5 秒ごとにポーリングします。先に新しいUIDを見た方が勝ち、内訳に `via poll` または `via idle` が出ます。Gmail の IDLE 通知は約15秒遅れることがあります。2本目の接続で `STATUS UIDNEXT` だけを叩くと、キャッシュされた値が返って約5秒遅れることもあります。既定の **`--poll-method noop`** は以前の Termux ヘルパー（`otp_idle.py`）と同じで、SELECT 済み INBOX に対して `NOOP`（新しい `EXISTS` を流す）のあと `STATUS UIDNEXT` を 0.5 秒ごとに送ります。比較用に `examine`（mailbox を再 EXAMINE して新しい UIDNEXT を取る）と `status`（STATUS のみ）もあります。`--mode idle` は IDLE のみ、`--mode poll` は 0.5 秒ポーリングのみです。監視フォルダの既定は `INBOX` です（Gmail のタブ分類でも OTP は INBOX に届きます）。必要なら `--mailbox "[Gmail]/All Mail"` も使えます。新しいUIDだけを取得します（`INTERNALDATE` + ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
+検知の既定は **`--mode hybrid`** です。一方のIMAP接続は **IDLE** を維持し、もう一方は **INBOX を SELECT したまま** 0.5 秒ごとにポーリングします。先に新しいUIDを見た方が勝ち、内訳に `via poll` または `via idle` が出ます。Gmail の IDLE 通知は約15秒遅れることがあります。2本目の接続で `STATUS UIDNEXT` だけを叩くと、キャッシュされた値が返って約5秒遅れることもあります。既定の **`--poll-method noop`** は定番のポーリング方式で、SELECT 済み INBOX に対して `NOOP`（新しい `EXISTS` を流す）のあと `STATUS UIDNEXT` を 0.5 秒ごとに送ります。比較用に `examine`（mailbox を再 EXAMINE して新しい UIDNEXT を取る）と `status`（STATUS のみ）もあります。`--mode idle` は IDLE のみ、`--mode poll` は 0.5 秒ポーリングのみです。監視フォルダの既定は `INBOX` です（Gmail のタブ分類でも OTP は INBOX に届きます）。必要なら `--mailbox "[Gmail]/All Mail"` も使えます。新しいUIDだけを取得します（`INTERNALDATE` + ヘッダー + 本文先頭16KiBの `BODY.PEEK`）。
+
+### ロードマップ
+
+- `screen do`: スクリーンショットに加えて `uiautomator dump` のテキストヒントを併用し、タップ精度を上げる。
+- `screen do --log DIR`: ステップごとの記録（スクリーンショットと操作）をローカルに保存して見直せるようにする。
+- アップロード前に、指定領域を端末内でぼかす/隠す。
+- Termux:API の音声認識で指示を声で入力する。
+- 実記録に基づくテストの追加、PyPI / Termux パッケージ化（任意）。
 
 ### Grok API の使い方
 
-`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`otp` は一切APIに接続しません。
+`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ（とローカルのプロフィールがあればそのテキスト）を送り、検証済みのJSON操作を1つ受け取って `rish` で実行します。`otp` は一切APIに接続しません。
 
 ### `screen` が `invalid_image` になるとき
 

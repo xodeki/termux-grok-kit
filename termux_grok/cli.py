@@ -277,6 +277,41 @@ def cmd_screen(a) -> int:
     return 0
 
 
+def cmd_screen_do(a) -> int:
+    from . import agent, shizuku
+    from .grok import GrokClient
+    profile = None if a.no_profile else agent.load_profile(a.profile)
+    if a.max_steps < 1:
+        raise SystemExit("--max-steps must be at least 1")
+    if not a.yes:
+        extra = " and your local profile text" if profile else ""
+        ans = input(
+            f"Each step sends a screenshot{extra} to api.x.ai. Screens can show private data. Continue? [y/N] "
+        )
+        if ans.strip().lower() != "y":
+            return 1
+    if not shizuku.available():
+        raise RuntimeError("`rish` not found. screen do needs Shizuku + rish (see README).")
+    client = GrokClient()
+    print(
+        f"goal: {a.goal}\n(max {a.max_steps} steps"
+        f"{', DRY RUN' if a.dry_run else ''}"
+        f"{', profile loaded' if profile else ''}; Ctrl-C to stop)",
+        file=sys.stderr,
+    )
+    executor = None if a.dry_run else agent.RishExecutor()
+    try:
+        res = agent.run_agent(
+            a.goal, client=client, capture=shizuku.screencap_png, executor=executor,
+            profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
+        )
+    finally:
+        if executor is not None:
+            executor.close()
+    print(f"result: {res.status} after {res.steps} step(s)", file=sys.stderr)
+    return 0 if res.ok else 1
+
+
 def cmd_ntp(a) -> int:
     from .ntp import get_offset
     off, srv = get_offset()
@@ -352,6 +387,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prompt", default="Describe what is on this Android screen and list the tappable controls.")
     s.add_argument("--yes", action="store_true", help="skip the privacy confirmation")
     s.set_defaults(fn=cmd_screen)
+    ss = s.add_subparsers(dest="screen_cmd", required=False)
+    d = ss.add_parser(
+        "do",
+        help="agent loop: look at the screen, ask Grok for one action, run it via rish, repeat",
+        description="Screenshot-driven agent (one step at a time, not real-time video). "
+                    "Stops and asks y/N before anything that submits, sends or buys.",
+    )
+    d.add_argument("goal", help='what to do, e.g. "抽選応募フォームを入力して。送信は押さないで"')
+    d.add_argument("--max-steps", type=int, default=15, help="step limit (default 15)")
+    d.add_argument("--dry-run", action="store_true", help="plan the next action and print it; execute nothing")
+    d.add_argument("--yes", action="store_true",
+                   help="skip the privacy notice only; submit/purchase confirmations are never skipped")
+    d.add_argument("--delay", type=float, default=1.0, help="seconds to let the UI settle after each action (default 1.0)")
+    d.add_argument("--profile", help="local profile file (default: $TERMUX_GROK_PROFILE or ~/.config/termux-grok/profile, chmod 600)")
+    d.add_argument("--no-profile", action="store_true", help="do not read or send any profile file")
+    d.set_defaults(fn=cmd_screen_do)
 
     n = sub.add_parser("ntp", help="show device clock offset against NTP")
     n.set_defaults(fn=cmd_ntp)
