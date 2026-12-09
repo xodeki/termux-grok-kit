@@ -20,6 +20,7 @@ What went wrong on a real phone (v0.1.4) and how this module avoids it:
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 import dataclasses
@@ -35,6 +36,12 @@ SCROLL_TRIES = 5
 SELECT_SCROLLS = 14
 POPUP_MARGIN = 0.07          # share of the screen height an autofill bar (Dashlane, Google) may cover
                              # above the keyboard
+MAX_ATTEMPTS = 3             # times text is typed into one field; then it is given up (never appended forever)
+AUTOFILL_WAIT = 0.8          # after the postal code the shop's script may fill city / town by itself
+POSTAL_RE = re.compile(r"郵便|〒|zip|postal|postcode", re.I)
+MAX_ATTEMPTS = 3             # times text is typed into one field; then it is given up (never appended forever)
+AUTOFILL_WAIT = 0.8          # after the postal code the shop's script may fill city / town by itself
+POSTAL_RE = re.compile(r"郵便|〒|zip|postal|postcode", re.I)
 KB_SETTLE = 0.4              # the keyboard slides in (Simeji): let the layout settle before the next tap
 
 
@@ -79,12 +86,20 @@ class Entry:
     status: str = ""             # "" | ok | unverified | failed | skipped
     note: str = ""
     expected: str | None = None
+    attempts: int = 0            # times text was typed into it (a failed field is not tried forever)
+    swept: bool = False          # the final re-check already ran for it
     asked: bool = False          # shown to Grok at least once
     value: str = ""
     checked: bool = False
     last: object = None          # the element as last seen (screen bounds at self.page_y)
 
+    @property
+    def gaveup(self) -> bool:
+        return self.status == "failed" and self.attempts >= MAX_ATTEMPTS
+
     def ledger(self) -> str:
+        if self.gaveup:
+            return f"FAILED after {self.attempts} tries: {self.note}. Given up: do not try this field again"
         if self.status == "ok":
             return "done, value checked"
         if self.status == "unverified":
@@ -143,6 +158,10 @@ class Registry:
         def free(en, fixed, kind):
             return en.sid not in used and en.fixed == fixed and en.kind == kind
 
+        def same_nature(en, e):
+            # a password box never takes over the entry of a normal field (or the other way round)
+            return en.last is None or en.kind != "field" or bool(en.last.is_password) == bool(e.is_password)
+
         # 1) sticky things (a position:fixed header): same signature and the same place on the
         #    screen although the page scrolled
         for k, e in enumerate(order):
@@ -165,7 +184,7 @@ class Registry:
             sig = _sig(e)
             best, dist = None, None
             for en in self.entries.values():
-                if not free(en, fixed, e.kind) or _esig(en) != sig or en.sticky:
+                if not free(en, fixed, e.kind) or _esig(en) != sig or en.sticky or not same_nature(en, e):
                     continue
                 d = abs(en.page_y - py)
                 if d <= self.tolerance and (dist is None or d < dist):
@@ -181,7 +200,7 @@ class Registry:
             fixed, py = page_y(e)
             best, dist = None, None
             for en in self.entries.values():
-                if not free(en, fixed, e.kind) or en.sticky or en.last is None:
+                if not free(en, fixed, e.kind) or en.sticky or en.last is None or not same_nature(en, e):
                     continue
                 if e.rid and en.rid and e.rid != en.rid:
                     continue
@@ -207,7 +226,7 @@ class Registry:
                 best.label = e.label
             best.page_y = py
             best.required = best.required or e.required
-            best.password = best.password or (e.kind == "field" and e.is_password)
+            best.password = e.kind == "field" and e.is_password     # what the node says now, never sticky
             best.value, best.checked = e.value, e.checked
             e.id = best.sid
             e.label = best.label or e.label
@@ -239,6 +258,46 @@ class Registry:
 
     def status_map(self) -> dict:
         return {sid: en.ledger() for sid, en in self.entries.items() if en.ledger()}
+
+    def confirm_source(self, sid: int) -> str | None:
+        """For "メールアドレス確認" / "…（確認用）" / "confirm …": the text typed into the field it confirms
+        (the nearest field above whose label is the same without the confirm word)."""
+        en = self.entries.get(sid)
+        if en is None or en.kind != "field":
+            return None
+        stem = re.sub(r"[（(]?(確認用?|再入力|もう一度|confirm(ation)?|re-?enter)[）)]?", "", en.label or "",
+                      flags=re.I).strip(" /:：・")
+        if not stem or stem == (en.label or "").strip():
+            return None
+        stem_n = uitree.norm_value(stem)
+        best = None
+        for o in self.entries.values():
+            if o.sid == sid or o.kind != "field" or o.password or not o.expected or o.page_y >= en.page_y:
+                continue
+            if uitree.norm_value(o.label) == stem_n and (best is None or o.page_y > best.page_y):
+                best = o
+        return best.expected if best else None
+
+    def problems(self) -> list[tuple[str, str]]:
+        """(label, why) for every non-password field that is still empty or does not show what was typed:
+        fields Grok tried to fill and required fields. Read from the latest value seen of each."""
+        out = []
+        for en in sorted(self.entries.values(), key=lambda x: x.page_y):
+            if en.kind not in ("field", "select") or en.password or en.fixed or en.sticky \
+                    or en.status in ("ok", "skipped"):
+                continue
+            if en.expected is None and not en.required:
+                continue
+            shown = (en.value or "").strip()
+            if en.expected is not None and shown and uitree.value_matches(en.expected, shown):
+                continue
+            if not shown:
+                out.append((en.label or en.rid or f"#{en.sid}", en.note or "was not filled"))
+            elif en.expected is not None:
+                out.append((en.label or en.rid or f"#{en.sid}",
+                            f"shows {uitree._clean(shown, 24)!r}, not the intended value"
+                            + (f"; {en.note}" if en.note else "")))
+        return out
 
     def unfilled_required(self) -> list[str]:
         return [en.label for en in sorted(self.entries.values(), key=lambda x: x.page_y)
@@ -275,6 +334,7 @@ class TreeSession:
     kb_bottom: int = 0           # WebView bottom with the keyboard up (once seen)
     last_scroll: tuple = (0, 0)  # (asked, moved) pixels of the latest page scroll
     settle_until: float = 0.0    # no taps before this time (keyboard still sliding in)
+    autofill_due: float | None = None   # the postal code was typed: the page may fill other fields soon
     _dump_failures: int = 0
 
     def __post_init__(self) -> None:
@@ -520,16 +580,21 @@ class TreeSession:
     # ---- text ---------------------------------------------------------------------
 
     def _insert(self, el: uitree.Element, text: str, password: bool, clip: threading.Thread | None,
-                clip_err: list) -> None:
+                clip_err: list, cleared: bool = False) -> None:
         if clip is not None:
             clip.join()
             if clip_err:
                 raise clip_err[0]
-        cleared = False
-        if hasattr(self.executor, "select_all_delete"):
-            cleared = self.executor.select_all_delete()
-        if not cleared and el.value and hasattr(self.executor, "clear_field"):
-            self.executor.clear_field(len(el.value))
+        if not cleared:
+            sel = False
+            if hasattr(self.executor, "select_all_delete"):
+                sel = self.executor.select_all_delete()
+            # Ctrl+A + DEL does not empty every WebView <input>: with text in the box, also
+            # END + DEL x length (select-all alone is never trusted)
+            if (el.value or "") and hasattr(self.executor, "clear_field"):
+                self.executor.clear_field(len(el.value) + 4)
+            elif not sel and (el.value or "") and hasattr(self.executor, "clear_field"):
+                self.executor.clear_field(len(el.value))
         if clip is not None:
             self.executor.paste()
             if password:
@@ -542,6 +607,56 @@ class TreeSession:
         else:
             self.executor.type_text(text)
         self.dirty = True
+
+    def _clear_verified(self, sid: int, el: uitree.Element) -> tuple[uitree.Element, bool]:
+        """Empty a field that has text in it, and READ it back before anything is pasted.
+
+        Try 1: select-all + DEL, then END + DEL x length. Try 2: Shift+END + DEL, then HOME + forward-DEL
+        x length. (True, element) when the box is empty (or cannot be read: the read-back after the
+        paste decides); (False, element) when text remains: nothing is pasted then.
+        """
+        for k in range(2):
+            n = len(el.value or "") + 4
+            if k == 0:
+                if hasattr(self.executor, "select_all_delete"):
+                    self.executor.select_all_delete()
+                if hasattr(self.executor, "clear_field"):
+                    self.executor.clear_field(n)
+            else:
+                if hasattr(self.executor, "clear_field_alt"):
+                    self.executor.clear_field_alt(n)
+                elif hasattr(self.executor, "clear_field"):
+                    self.executor.clear_field(n + 8)
+            self.dirty = True
+            if not self.refresh():
+                return el, True
+            cur = self.tree.by_id(sid)
+            if cur is None:
+                return el, True
+            el = cur
+            if not (el.value or "").strip():
+                return el, True
+            self.log(f"{self.tag} #{sid} still shows {uitree._clean(el.value, 24)!r} after clearing"
+                     f"{'; trying another way' if k == 0 else ''}")
+        return el, False
+
+    def _after_postal(self, sid: int) -> None:
+        """The postal code was typed: wait a moment, then read the page again, because the shop's own
+        script may have filled 市区町村 / the street by itself (those must not be typed on top)."""
+        if self.autofill_due is None:
+            return
+        entry = self.registry.get(sid)
+        if entry is not None and POSTAL_RE.search(f"{entry.label} {entry.rid}"):
+            return
+        wait = self.autofill_due - self.clock()
+        if wait > 0:
+            self.sleep(wait)
+        self.autofill_due = None
+        self.log(f"{self.tag} the postal code was entered: reading the page again (the shop may have "
+                 "filled city / street by itself)")
+        self.flush()
+        if self.dirty or self.moved:
+            self.refresh()
 
     def _start_clipboard(self, text: str) -> tuple[threading.Thread | None, list]:
         """Fill the clipboard in parallel with the tap (both take a few hundred ms)."""
@@ -559,13 +674,24 @@ class TreeSession:
         return t, err
 
     def fill(self, sid: int, text: str, *, password: bool = False) -> FillResult:
+        self._after_postal(sid)
         el = self.ensure_reachable(sid)
         if el is None:
             return self._result(sid, FillResult("failed", "could not bring the field into view"))
         if el.kind != "field":
             return self._result(sid, FillResult("failed", f"#{sid} is not a text field ({el.kind})"))
+        entry = self.registry.get(sid)
+        if not password and sid not in self.pending and (el.value or "").strip() \
+                and uitree.value_matches(text, el.value):
+            # already there (typed earlier, or filled by the page itself): do not touch it
+            if entry is not None:
+                entry.expected = text
+            return self._result(sid, FillResult("ok", "already shows the value"))
         if not self.pending:
             self.before = {e.id: e.value for e in self.tree.inputs}
+        if entry is not None:
+            entry.attempts += 1
+            entry.expected = text
         kb_before = self.kb_up
         clip, err = self._start_clipboard(text)
         focused = self._focus(sid, el)
@@ -577,18 +703,29 @@ class TreeSession:
                 clip.join()
             self.flush()
             return self._result(sid, FillResult("failed", "the field did not take focus"))
+        cleared = False
+        if (el.value or "").strip():
+            el, ok = self._clear_verified(sid, el)
+            if not ok:
+                if clip is not None:
+                    clip.join()
+                return self._result(sid, FillResult(
+                    "failed", f"could not empty the field (still shows {uitree._clean(el.value, 24)!r}); "
+                              "nothing was added"))
+            cleared = True
         try:
-            self._insert(el, text, password, clip, err)
+            self._insert(el, text, password, clip, err, cleared=cleared)
         except Exception as e:
             if clip is not None and err and hasattr(self.executor, "type_text"):
                 # no clipboard tool: the executor falls back by itself
-                self._insert(el, text, password, None, [])
+                self._insert(el, text, password, None, [], cleared=cleared)
             else:
                 raise
         self.pending[sid] = (text, password)
-        entry = self.registry.get(sid)
         if entry is not None:
             entry.expected = text
+            if POSTAL_RE.search(f"{entry.label} {entry.rid}"):
+                self.autofill_due = self.clock() + AUTOFILL_WAIT
         if not self.verify:
             return self._result(sid, FillResult("unverified", "not read back: --no-verify"))
         # a field low on the screen makes the page scroll when the keyboard appears: check now
@@ -598,11 +735,16 @@ class TreeSession:
         return FillResult("pending")
 
     def _refill(self, sid: int, text: str, password: bool) -> FillResult:
-        """Slow, strict path for a wrong value: tap, confirm focus IN THE TREE, insert, read back."""
+        """Slow, strict path for a wrong value: tap, confirm focus IN THE TREE, EMPTY the field and read
+        that back, paste, read back. At most two rounds; text is never added on top of old text."""
+        entry = self.registry.get(sid)
+        cur = None
         for attempt in range(2):
             el = self.ensure_reachable(sid)
             if el is None:
                 return FillResult("failed", "could not bring the field into view")
+            if entry is not None:
+                entry.attempts += 1
             clip, err = self._start_clipboard(text)
             self._tap_focus(el)
             ok_focus = False
@@ -616,7 +758,21 @@ class TreeSession:
                 if attempt == 1:
                     return FillResult("failed", "the field did not take focus")
                 continue
-            self._insert(el, text, password, clip, err)
+            if self._matches(el, text, password) is True:
+                if clip is not None:
+                    clip.join()
+                return FillResult("ok", "already correct")
+            cleared = False
+            if (el.value or "").strip():
+                el, ok = self._clear_verified(sid, el)
+                if not ok:
+                    if clip is not None:
+                        clip.join()
+                    shown = "(masked)" if password else repr(uitree._clean(el.value, 24))
+                    return FillResult("failed", f"could not empty the field (still shows {shown}); "
+                                                "nothing was added")
+                cleared = True
+            self._insert(el, text, password, clip, err, cleared=cleared)
             if self.refresh():
                 cur = self.tree.by_id(sid)
                 if cur is not None and self._matches(cur, text, password) is not False:
@@ -666,7 +822,12 @@ class TreeSession:
                 wrong.append((sid, text, pw, el.value))
         # fields that changed although nothing was meant for them (text landed in the wrong place)
         polluted = []
+        postal = any(POSTAL_RE.search(f"{(self.registry.get(i).label if self.registry.get(i) else '')} "
+                                      f"{(self.registry.get(i).rid if self.registry.get(i) else '')}")
+                     for i in pending)
         for e in self.tree.inputs:
+            if postal:
+                break      # the page fills city / town after the postal code: not text that landed by mistake
             if e.kind != "field" or e.id in pending or e.id not in self.before or e.value == self.before[e.id]:
                 continue
             entry = self.registry.get(e.id)
@@ -728,6 +889,9 @@ class TreeSession:
             return self._result(sid, FillResult("failed", "could not bring the dropdown into view"))
         if el.kind != "select":
             return self._result(sid, FillResult("failed", f"#{sid} is not a dropdown ({el.kind})"))
+        entry = self.registry.get(sid)
+        if entry is not None:
+            entry.expected = option
         if uitree.value_matches(option, el.value):
             return self._result(sid, FillResult("ok", "already chosen"))
         # the page does not move under the popup, so typed fields are checked afterwards
@@ -815,6 +979,49 @@ class TreeSession:
         except Exception:
             return False
         return True
+
+    # ---- final re-check ---------------------------------------------------------------
+
+    def sweep(self, limit: int = 14) -> list[str]:
+        """Before the run ends: every field Grok filled that is not confirmed (covered by an autofill
+        popup or the keyboard, scrolled out before the check, wrong after a retry) is looked at again.
+        The keyboard (and with it a popup) is dismissed, the page read again, and a field that is
+        still empty or wrong is filled once more. Each field is swept once. Returns log lines."""
+        self.tag = "[final]"
+        self.flush()
+        todo = [en for en in sorted(self.registry.entries.values(), key=lambda x: x.page_y)
+                if en.kind in ("field", "select") and not en.password and not en.fixed and not en.sticky
+                and en.expected is not None and not en.swept and en.status != "ok"
+                and not en.gaveup][:limit]
+        if not todo:
+            return []
+        self.log(f"{self.tag} re-checking {len(todo)} field(s) that are not confirmed: "
+                 + ", ".join(f'"{en.label}"' for en in todo))
+        if self.kb_up is not False:
+            self.hide_keyboard()     # BACK also closes an autofill popup (Dashlane) lying over the page
+        self.refresh()
+        done = []
+        for en in todo:
+            en.swept = True
+            el = self.ensure_reachable(en.sid)
+            if el is None:
+                en.note = en.note or "could not be scrolled into view"
+                continue
+            if en.kind == "select":
+                r = self.select(en.sid, en.expected)
+            elif uitree.value_matches(en.expected, el.value or ""):
+                self._result(en.sid, FillResult("ok", "confirmed in the final check"))
+                done.append(en.label)
+                continue
+            else:
+                r = self.fill(en.sid, en.expected)
+            self.flush()
+            r = self.results.get(en.sid, r)
+            self.log(f"{self.tag}   {en.label}: " + ("OK" if r.ok else f"still not filled — {r.note}"))
+            if r.ok:
+                done.append(en.label)
+        self.flush()
+        return done
 
     # ---- page scrolling -------------------------------------------------------------
 

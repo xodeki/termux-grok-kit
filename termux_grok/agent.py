@@ -132,6 +132,12 @@ Rules:
   screen layout), never by its position in the list. fill only "field" elements and select
   only "select" elements; links and buttons (e.g. a header link back to the shop) are never
   form fields.
+- A box's placeholder (hint="例）渋谷区") and id are independent evidence of what it is: 例）渋谷区 is a
+  city (市区町村), 例）○○町1-1-1 the rest of the address, 例）1000001 a postal code. If a label looks
+  shifted by one against its hint / id (a city box labelled 都道府県), trust the hint / id.
+- A field that already shows the right value (the shop may fill 市区町村 from the postal code) needs
+  no fill. Never add text to a field that shows something else: the CLI empties it first and
+  reads it back; if it reports the field could not be emptied, leave it and say so in done.
 - Addresses: when ADDRESS SPLIT is given, use its 都道府県 for the prefecture dropdown, its
   市区町村 for the city field and its それ以降の住所 for the rest. Enter 郵便番号 exactly as in the
   profile (digits only when the field asks for digits). Many shops fill 都道府県 / 市区町村 from the
@@ -216,6 +222,7 @@ class AgentResult:
     history: list[str] = field(default_factory=list)
     timings: dict = field(default_factory=dict)  # seconds: capture / prepare / api / exec / total, plus actions
     skipped: list[str] = field(default_factory=list)  # password fields left for the user
+    problems: list[str] = field(default_factory=list)  # "label (why)": fields left empty / not confirmed
 
     @property
     def ok(self) -> bool:
@@ -367,14 +374,35 @@ def is_risky(action: Action, element_label: str = "") -> bool:
     return False
 
 
+def notify_finished(summary: str, *, run=None, which=shutil.which) -> list[str]:
+    """Tell the user a `screen do` run has ended: a 300 ms vibration (`termux-vibrate -d 300`) and a
+    short toast with the summary. Needs Termux:API; whatever is missing is skipped silently.
+    Returns the commands that were run (for the log / tests)."""
+    run = run or subprocess.run
+    sent = []
+    for cmd in (["termux-vibrate", "-d", "300"], ["termux-toast", "-s", summary[:120]]):
+        if not which(cmd[0]):
+            continue
+        try:
+            run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            sent.append(cmd[0])
+        except Exception:
+            pass
+    return sent
+
+
 def is_password_target(action: Action, element=None) -> bool:
-    """A fill that would put something into a password field."""
+    """A fill that would put something into a password field.
+
+    With a UI element the element decides (its password attribute or its own パスワード label):
+    a model that marks an e-mail field "secret" does not turn it into a password field.
+    """
     if action.kind != "fill":
         return False
-    if action.secret:
-        return True
     if element is not None:
         return bool(element.is_password)
+    if action.secret:
+        return True
     from .uitree import PASSWORD_LABEL_RE
     return bool(PASSWORD_LABEL_RE.search(f"{action.label} {action.reason}"))
 
@@ -482,6 +510,9 @@ def ascii_input_text(text: str) -> str:
 
 KEYCODE_DEL = 67
 KEYCODE_MOVE_END = 123
+KEYCODE_MOVE_HOME = 122
+KEYCODE_FORWARD_DEL = 112
+KEYCODE_SHIFT_LEFT = 59
 KEYCODE_CTRL_LEFT = 113
 KEYCODE_A = 29
 MAX_CLEAR = 300
@@ -665,6 +696,17 @@ class RishExecutor:
         if n <= 0:
             return
         codes = [KEYCODE_MOVE_END] + [KEYCODE_DEL] * (n + 1)
+        for i in range(0, len(codes), 60):
+            self.keyevents(*codes[i:i + 60])
+
+    def clear_field_alt(self, n: int) -> None:
+        """Another way to empty a WebView <input> when Ctrl+A / DEL left text behind: select from the
+        start to the end with Shift+End and delete, then Home + forward-DEL n times."""
+        n = max(0, min(int(n), MAX_CLEAR))
+        self.shell.run(f"input keyevent {KEYCODE_MOVE_HOME}; "
+                       f"input keycombination {KEYCODE_SHIFT_LEFT} {KEYCODE_MOVE_END}; "
+                       f"input keyevent {KEYCODE_DEL}")
+        codes = [KEYCODE_MOVE_HOME] + [KEYCODE_FORWARD_DEL] * (n + 1)
         for i in range(0, len(codes), 60):
             self.keyevents(*codes[i:i + 60])
 
@@ -912,18 +954,32 @@ def run_agent(
     done_overrides = 0
 
     def finish(status: str, step: int, message: str = "") -> AgentResult:
+        problems: list[str] = []
+        if session is not None and not dry_run and status in ("done", "failed", "max_steps", "stuck"):
+            t0 = clock()
+            try:
+                session.sweep()      # last look: fill what is still empty or wrong, once
+            except Exception as e:   # the result must still be reported
+                log(f"[final] re-check stopped: {e}")
+            tot["exec"] += clock() - t0
         tot["total"] = clock() - t_start
         notes = []
         if skipped:
             notes.append("Password fields left for you to enter: " + ", ".join(skipped) + ".")
-        left = [x for x in registry.unfilled_required() if x not in skipped]
+        if session is not None and status in ("done", "failed", "max_steps", "stuck"):
+            probs = registry.problems()
+            problems = [f"{lab} ({why})" for lab, why in probs]
+            if problems:
+                notes.append("Left empty or not confirmed: " + "; ".join(problems) + ".")
+        shown = {lab for lab, _ in (registry.problems() if session is not None else [])}
+        left = [x for x in registry.unfilled_required() if x not in skipped and x not in shown]
         if left and status in ("done", "failed", "max_steps", "stuck"):
             notes.append("Required fields still empty: " + ", ".join(left) + ".")
         if coord_fallback:
             notes.append("WARNING: part of this run used screenshot coordinates because the UI tree "
                          "could not be read; check the filled fields.")
         message = " ".join([message] + notes).strip()
-        return AgentResult(status, step, message, history, dict(tot), list(skipped))
+        return AgentResult(status, step, message, history, dict(tot), list(skipped), problems)
 
     def page_scroll(tag: str) -> None:
         """Scroll on by ~60% of the screen; notice the end of the page."""
@@ -959,7 +1015,7 @@ def run_agent(
             en = registry.get(e.id)
             if en is None or en.fixed:
                 continue
-            if not en.asked or en.status == "failed":
+            if not en.asked or (en.status == "failed" and not en.gaveup):
                 return True
         return False
 
@@ -1142,8 +1198,13 @@ def run_agent(
                         ("text field" if act.kind == "fill" else "dropdown")
                     log(f"{tag} #{sid} \"{en.label}\" is {what}; not using it for {act.kind}")
                     return session._result(sid, FillResult("failed", f"#{sid} is {what}"))
+                if act.kind == "fill" and en is not None and en.gaveup and not bool(el and el.is_password):
+                    log(f"{tag} #{sid} \"{en.label}\": given up after {en.attempts} tries; not trying again")
+                    return session._result(sid, FillResult("failed", f"{en.note} (given up after {en.attempts} tries)"
+                                                           if "given up" not in en.note else en.note))
                 if act.kind == "fill":
-                    return session.fill(sid, act.text, password=bool(act.secret) or bool(en and en.password))
+                    is_pw = bool(act.secret) if el is None else bool(el.is_password)
+                    return session.fill(sid, act.text, password=is_pw or bool(en and en.password and el is None))
                 if act.kind == "select":
                     return session.select(sid, act.text)
                 if act.kind == "tap":
@@ -1172,7 +1233,25 @@ def run_agent(
             if en is not None and act.kind == "fill" and en.status == "ok" and not act.secret:
                 log(f"{tag} #{sid} \"{elabel}\" is already filled and checked; skipping")
                 continue
-            pw_target = is_password_target(act, el) or bool(en and en.password and act.kind == "fill")
+            pw_target = is_password_target(act, el) or bool(en and en.password and act.kind == "fill"
+                                                           and el is None)
+            if act.kind == "fill" and act.secret and el is not None and not pw_target:
+                # the model called it a password, the element says it is not (e.g. メールアドレス確認)
+                log(f"{tag} #{sid} \"{elabel}\" is not a password field (no password attribute, label "
+                    f"is not パスワード); the model's \"secret\" mark is ignored")
+                act = replace(act, secret="")
+                if not (act.text or "").strip() and en is not None:
+                    same = registry.confirm_source(sid)    # メールアドレス確認 -> what メールアドレス got
+                    if same:
+                        act = replace(act, text=same)
+                        log(f"{tag} #{sid} \"{elabel}\" confirms the field above: using its value")
+                if not (act.text or "").strip():
+                    if en is not None:
+                        en.status, en.note = "failed", "the model gave no text for it"
+                        en.attempts += 1
+                    history.append(f"step {step}: #{sid} \"{elabel}\" is a normal field; the reply had no text "
+                                   "for it — fill it with the profile value")
+                    continue
             if pw_target:
                 name = act.label or elabel or "password"
                 if password_value is None:

@@ -24,6 +24,8 @@ MAX_LABEL = 60
 
 _BOUNDS_RE = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 PASSWORD_LABEL_RE = re.compile(r"password|passcode|passwort|パスワード|暗証番号|ﾊﾟｽﾜｰﾄﾞ", re.I)
+# a label like メールアドレス / E-mail / メール確認 is never a password field, whatever else is on the page
+EMAIL_LABEL_RE = re.compile(r"メール|ﾒｰﾙ|e-?mail|mail", re.I)
 _EDIT_HINTS = ("edittext", "autocompletetextview", "searchview$searchautocomplete")
 # Browser chrome, not page content: the address bar is an EditText too.
 _BROWSER_CHROME_IDS = ("url_bar", "search_box_text", "omnibox", "mozac_browser_toolbar_url_view",
@@ -407,7 +409,17 @@ class Element:
 
     @property
     def is_password(self) -> bool:
-        return self.password or bool(PASSWORD_LABEL_RE.search(f"{self.label} {self.hint} {self.rid}"))
+        """The node itself says password="true", or its OWN label says パスワード / password.
+
+        v0.1.6/7 also looked at the placeholder and the resource-id, and a field kept the flag
+        for good once it had been seen as one. An e-mail-like label (メールアドレス確認) is never a
+        password field unless the node has the password attribute.
+        """
+        if self.password:
+            return True
+        if self.kind != "field" or EMAIL_LABEL_RE.search(self.label or ""):
+            return False
+        return bool(PASSWORD_LABEL_RE.search(self.label or ""))
 
     def describe(self) -> str:
         lab = f' "{self.label}"' if self.label else ""
@@ -547,6 +559,10 @@ def _field_label(nodes: list[Node], f: Node, inputs: list[Node],
     fh = max(60, b - t)
     reach = max(200, 2 * fh)
     above, left, marks = [], [], []
+    # what an input / dropdown shows (its value, e.g. 東京(23区内)) is not a label for the box below it,
+    # even when the page draws that text as a separate node outside the input's own bounds
+    echo = {norm_value(x.text or _descendant_text(x, 1)) for x in inputs if x.is_select or x.is_edit}
+    echo.discard("")
     for n in nodes:
         if n is f or n.is_edit or n.is_select or n.is_buttonish or n.is_webview:
             continue
@@ -554,6 +570,8 @@ def _field_label(nodes: list[Node], f: Node, inputs: list[Node],
             continue
         txt = n.text or n.desc
         if not txt:
+            continue
+        if norm_value(txt) in echo and txt.strip() not in REQUIRED_MARKS:
             continue
         if n.children and n.clickable and not (n.text or n.desc):
             continue

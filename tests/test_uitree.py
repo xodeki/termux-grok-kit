@@ -276,7 +276,7 @@ class TreeLoop(unittest.TestCase):
         i = form_ids()
         s = Sim([batch({"type": "fill", "id": i["email"], "text": "taro@example.com"}), DONE], device=dev)
         self.assertEqual(dev.values["email"], "taro@example.com")
-        self.assertIn(("clear", len("old@example.com")), dev.calls)
+        self.assertIn(("clear", len("old@example.com") + 4), dev.calls)   # v0.1.8: + 4, then read back
         self.assertEqual(s.res.status, "done")
 
     def test_field_that_never_takes_text_fails_with_bounded_retries(self):

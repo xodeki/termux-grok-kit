@@ -278,6 +278,57 @@ def cmd_screen(a) -> int:
 
 
 def cmd_screen_do(a) -> int:
+    """`screen do`, then a short vibration + toast when it ends (done, stopped, interrupted or failed
+    with an error). `--no-vibrate` turns that off; without Termux:API nothing happens."""
+    from . import agent
+    a._summary = None
+    status = "error"
+    try:
+        rc = _screen_do(a)
+        status = "done" if rc == 0 else "stopped"
+        return rc
+    except KeyboardInterrupt:
+        status = "interrupted"
+        raise
+    finally:
+        if getattr(a, "_run_started", False) and not getattr(a, "no_vibrate", False):
+            agent.notify_finished(a._summary or f"termux-grok: {status}")
+
+
+def _save_ui_hooks(directory: str, observe, dump_ui):
+    """--save-ui DIR: keep every UI dump the run reads (XML, on this phone only; it contains the page
+    text and what was typed) so a wrong label or target can be examined afterwards."""
+    d = os.path.abspath(os.path.expanduser(directory))
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    count = [0]
+
+    def keep(xml):
+        if xml:
+            count[0] += 1
+            p = os.path.join(d, f"ui_{count[0]:04d}.xml")
+            try:
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(xml)
+            except OSError:
+                pass
+        return xml
+
+    print(f"saving every UI dump to {d} (local only; it contains page text and what was typed)", file=sys.stderr)
+    new_observe = None
+    if observe is not None:
+        def new_observe(use_tree=True):
+            frame, xml = observe(use_tree)
+            keep(xml)
+            return frame, xml
+    new_dump = None
+    if dump_ui is not None:
+        def new_dump():
+            return keep(dump_ui())
+    return new_observe, new_dump
+
+
+def _screen_do(a) -> int:
     from . import agent, profiles, shizuku
     from .grok import GrokClient
     if a.max_steps < 1:
@@ -324,6 +375,7 @@ def cmd_screen_do(a) -> int:
         )
         if ans.strip().lower() != "y":
             return 1
+    a._run_started = True      # from here on the end of the run is announced (vibration)
     if not shizuku.available():
         raise RuntimeError("`rish` not found. screen do needs Shizuku + rish (see README).")
     from . import grok, imaging
@@ -367,6 +419,8 @@ def cmd_screen_do(a) -> int:
         observe = getattr(device, "observe", None)
         dump_ui = getattr(device, "dump_ui", None)
         capture = None if observe else shizuku.screencap_png
+    if a.save_ui:
+        observe, dump_ui = _save_ui_hooks(a.save_ui, observe, dump_ui)
     executor = device
     if device is not None and hasattr(device, "save_clipboard"):
         device.save_clipboard()   # all text goes in by paste; your clipboard is put back at the end
@@ -397,7 +451,15 @@ def cmd_screen_do(a) -> int:
         print(f"screenshots downscaled with {prepare.method_name}", file=sys.stderr)
     if res.skipped:
         print("password fields left for you: " + ", ".join(res.skipped), file=sys.stderr)
+    if res.problems:
+        print("left empty or not confirmed: " + "; ".join(res.problems), file=sys.stderr)
     print(f"result: {res.status} after {res.steps} step(s)", file=sys.stderr)
+    bits = [f"termux-grok: {res.status} after {res.steps} step(s)"]
+    if res.skipped:
+        bits.append(f"{len(res.skipped)} password field(s) for you")
+    if res.problems:
+        bits.append(f"{len(res.problems)} field(s) not filled")
+    a._summary = "; ".join(bits)
     return 0 if res.ok else 1
 
 
@@ -528,6 +590,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "the run with 'done' at any time (v0.1.4 behaviour)")
     d.add_argument("--no-verify", action="store_true",
                    help="do not read each field back after typing (faster, less safe)")
+    d.add_argument("--save-ui", metavar="DIR",
+                   help="save every UI dump (XML) of the run into DIR on this phone, for diagnosing a wrong "
+                        "label or field; the files contain page text and what was typed, so keep them private")
+    d.add_argument("--no-vibrate", action="store_true",
+                   help="do not vibrate (termux-vibrate -d 300) and show a toast when the run ends "
+                        "(needs Termux:API; skipped silently without it)")
     d.add_argument("--allow-passwords", action="store_true",
                    help="fill password fields with the 'password:' line of the profile (never sent to the API). "
                         "Without it password fields are skipped and left for you")

@@ -114,7 +114,8 @@ def shop_form():
 class BraveSim:
     def __init__(self, focus_delay=0.5, deaf_taps=0, sdk=34, cmd_cost=0.12, dump_cost=2.2,
                  values=None, wrong_focus_once=False, layout="long", label_after=False, popup=False,
-                 rids=True):
+                 rids=True, ctrla_noop=False, stubborn=False, never_clear=False, steal_first=(),
+                 city_autofill=None):
         self.shop = layout == "shop"
         self.items, self.page_h = shop_form() if self.shop else long_form()
         self.prefs = PREFS47 if self.shop else PREFS
@@ -122,6 +123,13 @@ class BraveSim:
         self.popup_overlay = popup         # an autofill popup sits on top of the keyboard and eats taps
         self.rids = rids                   # Chromium exposes the HTML id as resource-id (not always)
         self.header_taps = 0
+        self.ctrla_noop = ctrla_noop       # Ctrl+A does nothing in this <input> (WebView)
+        self.stubborn = stubborn           # DEL only works on a Shift+End selection
+        self.never_clear = never_clear     # nothing can empty the field
+        self.steal_first = set(steal_first)  # rids whose first paste is lost (an autofill popup is on top)
+        self.stolen = []
+        self.inserts = []                  # (rid, text) of every paste / input
+        self.city_autofill = city_autofill  # text the page puts in 市区町村 after the postal code
         self.values = dict(values or {})
         self.radio = {}            # rid -> chosen option
         self.checked = set()
@@ -335,12 +343,20 @@ class BraveSim:
     def _insert(self, text):
         if not self.focused:
             return
+        self.inserts.append((self.focused, text))
+        if self.focused in self.steal_first:
+            self.steal_first.discard(self.focused)
+            self.stolen.append(self.focused)
+            self.select_all = False
+            return
         cur = "" if self.select_all else self.values.get(self.focused, "")
         val = cur + text
         if self.shop and self.focused == "zip":
             val = "".join(c for c in val if c.isdigit())[:7]     # digits only, maxlength 7
             if val in ZIP_LOOKUP:                                # the page fills prefecture and city
                 self.values["pref"], self.values["city"] = ZIP_LOOKUP[val]
+                if self.city_autofill:
+                    self.values["city"] = self.city_autofill
         if self.shop and self.focused == "tel":
             val = "".join(c for c in val if c.isdigit() or c == "-")[:13]
         self.values[self.focused] = val
@@ -356,11 +372,16 @@ class BraveSim:
         elif code == 279:
             self._insert(self.clipboard)
         elif code == 67:
+            if self.never_clear or (self.stubborn and not self.select_all):
+                return
             if self.focused:
                 self.values[self.focused] = "" if self.select_all else self.values.get(self.focused, "")[:-1]
             self.select_all = False
-        elif code == 123:
+        elif code in (123, 122):
             self.select_all = False
+        elif code == 112:
+            if self.focused and not (self.never_clear or self.stubborn):
+                self.values[self.focused] = self.values.get(self.focused, "")[1:]
 
     def scroll_by(self, dy):
         if self.popup is not None:
@@ -396,7 +417,9 @@ class BraveSim:
                         self.key(int(c))
             elif p.startswith("input keycombination"):
                 codes = p.split()[2:]
-                if codes == ["113", "29"]:
+                if codes == ["113", "29"] and not (self.ctrla_noop or self.stubborn or self.never_clear):
+                    self.select_all = True
+                elif codes == ["59", "123"] and not self.never_clear:
                     self.select_all = True
             elif p.startswith("input text"):
                 payload = p[len("input text"):].strip().strip("'").replace("%s", " ")
