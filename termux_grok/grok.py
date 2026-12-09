@@ -1,6 +1,7 @@
 """Minimal client for the xAI (Grok) API using only the Python standard library.
 
 Uses the Responses endpoint: POST {base}/v1/responses
+(`form` uses POST {base}/v1/chat/completions with a strict JSON schema, see chat_json)
 Docs: https://docs.x.ai/docs/api-reference
 
 The API key is read from the XAI_API_KEY environment variable and is never
@@ -76,9 +77,9 @@ class GrokClient:
         return payload
 
     # -- transport ----------------------------------------------------------
-    def _post(self, payload: dict) -> dict:
+    def _post(self, payload: dict, path: str = "/v1/responses") -> dict:
         req = urllib.request.Request(
-            f"{self.base_url}/v1/responses",
+            f"{self.base_url}{path}",
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {self.api_key}"},
@@ -123,6 +124,49 @@ class GrokClient:
             if kw.get("reasoning_effort") and "http 400" in msg and "reasoning" in msg:
                 kw = dict(kw, reasoning_effort=None)
                 return self.extract_text(self._post(self.build_payload(prompt, **kw)))
+            raise
+
+
+    # -- structured output (chat completions) ---------------------------------
+    def build_chat_payload(self, messages: list[dict], schema: dict, name: str = "result",
+                           reasoning_effort: str | None = None,
+                           max_tokens: int | None = 4096) -> dict:
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": name, "strict": True, "schema": schema}},
+        }
+        if max_tokens:
+            payload["max_completion_tokens"] = max_tokens
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
+        return payload
+
+    def chat_json(self, messages: list[dict], schema: dict, name: str = "result", **kw):
+        """POST /v1/chat/completions with response_format json_schema (strict); returns the parsed
+        JSON object. The schema only fixes the shape: callers must still validate the content."""
+        def once(k):
+            resp = self._post(self.build_chat_payload(messages, schema, name, **k), "/v1/chat/completions")
+            try:
+                msg = resp["choices"][0]["message"]
+            except (KeyError, IndexError, TypeError):
+                raise GrokError("no choices in response")
+            if msg.get("refusal"):
+                raise GrokError(f"model refused: {str(msg['refusal'])[:200]}")
+            text = msg.get("content")
+            if not isinstance(text, str) or not text.strip():
+                raise GrokError("empty response")
+            try:
+                return parse_json_reply(text)
+            except ValueError:
+                raise GrokError("response is not valid JSON")
+        try:
+            return once(kw)
+        except GrokError as e:
+            msg = str(e).lower()
+            if kw.get("reasoning_effort") and "http 400" in msg and "reasoning" in msg:
+                return once(dict(kw, reasoning_effort=None))
             raise
 
 

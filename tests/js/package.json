@@ -1,0 +1,7 @@
+{
+  "name": "termux-grok-form-tests",
+  "private": true,
+  "description": "jsdom tests for termux_grok/js/form_core.js (run: npm install && npm test)",
+  "scripts": { "test": "node --test" },
+  "devDependencies": { "jsdom": "^26.1.0" }
+}

@@ -1,7 +1,7 @@
 [project]
 name = "termux-grok-kit"
-version = "0.1.8"
-description = "Termux/Android developer tools around the Grok (xAI) API: e-mail OTP helper, Grok mail triage, Shizuku screen description."
+version = "0.2.0"
+description = "Termux/Android tools around the Grok (xAI) API: fill web forms from a profile with a bookmarklet, e-mail OTP helper, Grok mail triage, Shizuku screen agent."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -14,4 +14,4 @@ termux-grok = "termux_grok.cli:main"
 packages = ["termux_grok"]
 
 [tool.setuptools.package-data]
-termux_grok = ["termux-url-opener"]
+termux_grok = ["termux-url-opener", "js/*.js"]

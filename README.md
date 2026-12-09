@@ -4,7 +4,8 @@
 
 Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
 
-- **`screen do "<goal>"`** – a screenshot-driven phone agent powered by **Grok vision**: it looks at the screen, asks Grok for the next action as strict JSON, runs it with `input` through Shizuku/`rish`, and repeats. It stops and asks y/N before anything that submits, sends or buys. [Details below.](#headline-screen-do)
+- **`form`** (new in v0.2.0) – fill the web form you are looking at in Brave / Chrome with one tap: a bookmarklet reads the form, Grok maps your profile to its fields (JSON only, checked on the phone), tested code fills the page. Never submits. [Details below.](#headline-v020-form--fill-a-web-form-in-brave--chrome-with-one-tap)
+- `screen do "<goal>"` – the fallback for apps and pages a bookmarklet cannot reach: a screenshot-driven phone agent powered by **Grok vision**: it looks at the screen, asks Grok for the next action as strict JSON, runs it with `input` through Shizuku/`rish`, and repeats. It stops and asks y/N before anything that submits, sends or buys. [Details below.](#fallback-screen-do)
 - `otp` – wait for a one-time code that arrives in *your own* mailbox (IMAP), then print / copy / type it. Runs 100% locally.
 - `triage` – classify and summarise your recent e-mails with **Grok** (Responses API). One-time codes and other long numbers are masked on-device before anything is sent.
 - `screen` – describe an Android screen with **Grok vision** (no actions). By default it uses the newest saved screenshot; `--capture` takes a live shot through Shizuku/`rish`, or pass any PNG with `--image`.
@@ -14,7 +15,50 @@ Pure standard library (Python ≥ 3.9). No scraping, no bypassing of any site's 
 
 > English first, 日本語は [下](#日本語) にあります。
 
-## Headline: `screen do`
+## Headline (v0.2.0): `form` – fill a web form in Brave / Chrome with one tap
+
+A **bookmarklet** reads the form on the page you are looking at, `termux-grok` on the same phone asks **Grok** which profile value goes into which field, and the bookmarklet fills the page. Grok only answers a JSON mapping `{field → value | option | tick}`; it never writes code. The code that runs in the page is fixed, lives in [`termux_grok/js/form_core.js`](termux_grok/js/form_core.js) and is tested in CI.
+
+**What it does**
+
+1. *Read.* Every visible input, select, textarea, checkbox and radio (also in same-origin iframes) gets a stable ref (`data-tg-ref`). For each one: tag/type, name, id, autocomplete, placeholder, required, maxlength, the options of a select, the current value (never a password) and its **label** – `<label for>`, a wrapping `<label>`, `aria-labelledby`, `aria-label`, the text in the field's own box (so a label that comes *after* its input in the page source still belongs to it), the nearest text above it on screen, then the text before it.
+2. *Map.* The schema goes to `termux-grok form serve` on `127.0.0.1` (secret token). It calls `POST https://api.x.ai/v1/chat/completions` with a strict JSON schema, then **checks the answer**: the ref must exist, a select value must be one of its options (exact value or exact text, never a default), the value must fit `maxlength` (a phone or postal code may lose its hyphens to fit; nothing is cut), every typed value must come from your profile (so text a page writes into its labels cannot be filled in), no password fields, no consent / terms boxes, no read-only fields, nothing twice. A confirm field (`メールアドレス（確認用）`) gets the value of the field it confirms. The profile's `住所:` line is split into 都道府県 / 市区町村 / それ以降の住所 as before.
+3. *Fill.* In page order, with the browser's own value setter and `input` / `change` / `blur` events (React / Vue forms see it). After the postal code it waits 0.5 s so the shop's own address lookup can run, and fields that already hold the right value are left alone. Filled fields get a green outline, fields for you an orange one, and a small panel says **Filled / Skipped / Needs you** (passwords, consent boxes, required fields the profile has nothing for). The phone vibrates when it is done (`--no-vibrate`). **It never presses submit and never ticks consent / terms boxes.**
+
+**30-second setup** (phone, Termux; `XAI_API_KEY` set, a profile in `~/.config/termux-grok/profiles/`, Termux:API app + `pkg install termux-api`)
+
+```sh
+pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
+termux-grok form bookmarklet      # makes the bookmarklet with your token and copies it
+```
+
+In Brave: open any page → ⋮ → ☆ (add bookmark) → ⋮ → Bookmarks → long-press the new bookmark → **Edit** → Name `tgfill`, URL: delete everything and **paste** → save.
+
+```sh
+termux-grok form serve            # choose the profile, confirm, keep it running
+```
+
+On the form: tap the **address bar**, type **`tgfill`**, tap the suggestion with the ☆. The first time, allow **local network / localhost access** if the browser asks. Check the page, then press the shop's button yourself.
+
+*If the page cannot reach Termux* (some sites forbid it, or the page is plain `http://`), the panel switches to **copy / paste mode**: tap **Copy form data**, run `termux-grok form map` in Termux (reads the clipboard, puts the result back), return to the browser, tap **Paste & fill** (if the browser does not allow reading the clipboard, long-press the box, paste, tap again).
+
+**Safety**
+
+* The server listens on **127.0.0.1 only**, checks the `Host` header, needs the **secret token** (`~/.config/termux-grok/form.json`, mode 600) in every request, accepts at most 1 MB, one form at a time, and stops after 30 idle minutes (`--idle`). `form bookmarklet --rotate` makes a new token (the old bookmark stops working).
+* **Your profile goes to xAI**, together with the form's labels, options and current values. **Not sent:** password lines of the profile, password fields, the page URL. The log shows counts and labels, never values.
+* **No password filling** in `form` mode, not even opt-in: the value would have to pass through page-visible JavaScript, and the browser's own password manager does this better. `screen do --allow-passwords` is unchanged.
+* Nothing is submitted, nothing is bought; consent / terms boxes are always left for you.
+
+**What works where (researched, not yet tested on a phone)**
+
+* **Chrome on Android:** since Chrome 142 a public `https://` page asks *"… wants to access devices on your local network"* the first time it calls localhost (Chrome 145+ calls it the *loopback* permission). Allow it once per site. Plain `http://` pages cannot reach localhost at all → copy / paste mode. The server also answers the older Private Network Access preflight (`Access-Control-Allow-Private-Network: true`).
+* **Brave on Android:** the same permission prompt (Brave 1.88+, *Localhost access*); it can also be set in Settings → Site settings → *Localhost access*. Brave Shields filter lists may block requests to localhost on some sites → allow it, or use copy / paste mode.
+* **Starting a bookmarklet on Android:** only from the address bar suggestion (type its name). Opening it from the bookmarks list loads it without the page; pasting `javascript:` into the address bar drops the `javascript:` part.
+* A page whose **Content-Security-Policy** (`connect-src`) does not allow `http://127.0.0.1` blocks the request → copy / paste mode. A CSP that blocks bookmarklets entirely is rare but possible; then use `screen do`.
+
+**Known limits:** fields in cross-origin iframes or closed shadow DOM are not seen; custom widgets that are not real inputs (a styled dropdown made of `<div>`s) are not filled; the token is visible to the page's own scripts while the bookmarklet runs, so a hostile page could reuse it while `form serve` runs (it would only get your profile values that fit its form – what filling its form gives it anyway); rotate the token if in doubt; a value Grok reformats beyond what the check accepts (for example romaji of a name the profile has only in kana) is rejected and listed under *Needs you*; the fixture form and the jsdom tests are synthetic.
+
+## Fallback: `screen do`
 
 ```sh
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" --dry-run
@@ -158,6 +202,8 @@ flowchart LR
 
 ## How the Grok API is used
 
+`form` (v0.2.0) uses `POST https://api.x.ai/v1/chat/completions` with `response_format: {type: json_schema, strict: true}` and a mapping schema (`fills: [{ref, action: set|select|check, value}]`, `unmapped`), model `grok-4.3` without reasoning by default (`--model` or `XAI_FORM_MODEL`). The answer is validated on the phone before it reaches the page (see above).
+
 `termux_grok/grok.py` is a ~100 line stdlib client for `POST https://api.x.ai/v1/responses`
 (`Authorization: Bearer $XAI_API_KEY`, model from `XAI_MODEL`, default `grok-4.7`; `screen do` uses its own faster default, see [Speed](#speed-screen-do)).
 
@@ -299,7 +345,10 @@ password fields left for you: パスワード, パスワード確認
 
 ```sh
 python -m unittest discover -s tests -v
+cd tests/js && npm ci && npm test      # bookmarklet JS in jsdom (node 18+)
 ```
+
+v0.2.0: `tests/test_form.py` runs the real local server on a random localhost port (token, CORS / Private Network Access preflight, `Host` check, size / busy limits, Grok failure, report) and the mapping checks; `tests/js/form.test.js` loads the synthetic shop fixture `tests/fixtures/shop_form.html` (labels after their inputs, a `ショップへ戻る` header link, a postal-code lookup that fills 都道府県 / 市区町村, a 都道府県 select with `東京(23区内)`, 市区町村 / それ以降の住所, a password field, a consent box) in jsdom, builds the real bookmarklet and checks reading, filling, the React-style controlled input, same-origin iframes, the copy / paste fallback and a wrong token.
 
 Since v0.1.5 a shell-level simulator of a long Brave registration form (`tests/brave_sim.py`) drives the real rish executor command by command: focus arrives late (or a tap is ignored), the keyboard shrinks the page, only on-screen fields appear in a dump, `input text` is mangled as a Japanese keyboard would do, and a 都道府県 dropdown opens a scrolling list. The tests check that every value lands in its own field (カナ in the フリガナ field), that nothing is typed through `input text`, that passwords are skipped and listed, that the page is scrolled to the end before `done`, that ids stay the same across scrolls and an old id is scrolled back to, plus registry/ledger and timing checks on the simulated clock. Since v0.1.7 it also has a shop layout (`layout="shop"`): a fixed "ショップへ戻る" header link, labels after their inputs in the page source, placeholders, 47 prefectures, a digits-only 7-digit 郵便番号 that fills 都道府県 / 市区町村 like a postal-code lookup, and an autofill bar over the keyboard; `tests/test_v017.py` and `tests/test_v018.py` (password detection, clearing that does not work, postal-code autofill, a paste lost under an autofill popup, the final check, the vibration) check the labels, the values of every field, that the header is never scrolled to, the address split and the dropdown rules. The simulator is synthetic; it was not compared with a real phone.
 
@@ -331,6 +380,7 @@ python -m termux_grok screen --image shot.png --yes --prompt "What is on this sc
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
 * Mail is opened read-only and never marked as read.
 * Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
+* `form` sends your selected profile text (without password lines) and the form's labels / options / current values to api.x.ai, once per tap; the local server is 127.0.0.1-only and token-protected. See [Safety](#headline-v020-form--fill-a-web-form-in-brave--chrome-with-one-tap).
 * `screen do` sends a screenshot (and your selected local profile text) on **every step**; the privacy notice appears first. It never submits, sends or buys without a `y/N` from you.
 * A screenshot can contain private information – review before sending. By default `screen` may pick an **old** gallery screenshot (it still asks `y/N` unless `--yes`). It prints the file name and age first, and warns more strongly if the file is older than 10 minutes. Confirm you meant that file, or use `--capture` / `--image`.
 
@@ -344,7 +394,8 @@ MIT
 
 Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開発者向けツール集です。標準ライブラリのみで動作します。
 
-- **`screen do "<指示>"`** – **Grok のビジョン**で動くスクリーンショット駆動のスマホエージェント。画面を見て、次の操作を厳密なJSONでGrokに決めてもらい、Shizuku/`rish` の `input` で実行し、これを繰り返します。送信・購入などの前には必ず y/N で止まります。[詳細は下](#ヘッドライン-screen-do)
+- **`form`**（v0.2.0 の新機能）– Brave / Chrome で表示中のフォームをワンタップで入力。ブックマークレットがフォームを読み、Grok がプロフィールを各欄に対応付け（JSON のみ、スマホ側で検査）、テスト済みのコードがページに入力します。送信はしません。[詳細は下](#ヘッドライン-v020-form--brave--chrome-のフォームをワンタップで入力)
+- `screen do "<指示>"` – ブックマークレットが届かないアプリやページ向けの予備。**Grok のビジョン**で動くスクリーンショット駆動のスマホエージェント。画面を見て、次の操作を厳密なJSONでGrokに決めてもらい、Shizuku/`rish` の `input` で実行し、これを繰り返します。送信・購入などの前には必ず y/N で止まります。[詳細は下](#予備-screen-do)
 - `otp` – **自分の**メールボックスに届くワンタイムコードをIMAPで待ち受け、表示・コピー・入力します（処理はすべて端末内）。
 - `triage` – 直近のメールを **Grok** で分類・要約します。ワンタイムコードなど4桁以上の数字は、送信前に端末上で `####` に置き換えます。
 - `screen` – Androidの画面を **Grok のビジョン**で説明します（操作はしません）。既定では保存済みの最新スクリーンショットを使い、`--capture` で Shizuku/`rish` によるライブ撮影、`--image` で任意のPNGを指定できます。
@@ -352,7 +403,50 @@ Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開�
 
 サイト側の保護の回避は行いません。送信・購入は、あなたが `y/N` で明示的に許可しない限り実行されません。
 
-### ヘッドライン: `screen do`
+### ヘッドライン (v0.2.0): `form` – Brave / Chrome のフォームをワンタップで入力
+
+**ブックマークレット**が表示中のページのフォームを読み取り、同じスマホの `termux-grok` が **Grok** に「どのプロフィール値をどの欄に入れるか」を聞き、ブックマークレットがページに入力します。Grok が返すのは JSON の対応表 `{欄 → 値 | 選択肢 | チェック}` だけで、コードは書きません。ページ内で動くコードは固定で、[`termux_grok/js/form_core.js`](termux_grok/js/form_core.js) にあり、CI でテストしています。
+
+**動作**
+
+1. *読み取り*: 表示中の input / select / textarea / チェックボックス / ラジオ（同一オリジンの iframe も）に固定の ref（`data-tg-ref`）を付け、種類・name・id・autocomplete・placeholder・必須・maxlength・選択肢・現在の値（パスワードは読まない）・**ラベル**を集めます。ラベルは `<label for>`、囲む `<label>`、`aria-labelledby`、`aria-label`、その欄だけを含む枠の中の文字（ページのソースでラベルが入力欄の**後ろ**にあっても正しく対応）、画面上で真上の文字、直前の文字の順に探します。
+2. *対応付け*: スキーマを `127.0.0.1` の `termux-grok form serve` に送ります（秘密トークン付き）。サーバーは `POST https://api.x.ai/v1/chat/completions`（厳密な JSON スキーマ）を呼び、**答えを検査**します。ref が存在すること、select の値が選択肢の中にあること（value か表示文字の完全一致。既定値は選ばない）、`maxlength` に収まること（電話番号・郵便番号はハイフンを除いて収まるなら可。切り詰めはしない）、入力する値がプロフィール由来であること（ページがラベルに書いた文章は入力されない）、パスワード欄・同意/規約のチェック・読み取り専用欄・二重入力はすべて拒否。確認欄（`メールアドレス（確認用）`）は確認元の欄と同じ値になります。プロフィールの `住所:` はこれまで通り 都道府県 / 市区町村 / それ以降の住所 に分割して渡します。
+3. *入力*: ページの順に、ブラウザ本来の value setter と `input` / `change` / `blur` イベントで入力します（React / Vue のフォームでも反映）。郵便番号のあとは 0.5 秒待ってショップの住所自動入力を待ち、すでに正しい値の欄には触りません。入力した欄は緑、あなたが入力する欄はオレンジの枠になり、小さなパネルに **入力済み / スキップ / 要対応**（パスワード、同意チェック、プロフィールにない必須欄）が出ます。終わるとスマホが振動します（`--no-vibrate` で無効）。**送信ボタンは押さず、同意・規約のチェックも入れません。**
+
+**30秒セットアップ**（スマホの Termux。`XAI_API_KEY` を設定済み、`~/.config/termux-grok/profiles/` にプロフィール、Termux:API アプリ + `pkg install termux-api`）
+
+```sh
+pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
+termux-grok form bookmarklet      # トークン入りのブックマークレットを作ってクリップボードにコピー
+```
+
+Brave で: 適当なページを開く → ⋮ → ☆（ブックマークを追加）→ ⋮ → ブックマーク → 追加したブックマークを長押し → **編集** → 名前 `tgfill`、URL は全部消して**貼り付け** → 保存。
+
+```sh
+termux-grok form serve            # プロフィールを選び、確認して、そのまま起動しておく
+```
+
+フォームのページで: **アドレスバー**をタップ → **`tgfill`** と入力 → ☆の付いた候補をタップ。初回に「**ローカルネットワーク / localhost へのアクセス**」を求められたら許可します。内容を確認し、送信ボタンは自分で押してください。
+
+*ページから Termux に届かないとき*（サイトが禁止している、または `http://` のページ）は、パネルが **コピー / 貼り付けモード**になります。**Copy form data** をタップ → Termux で `termux-grok form map`（クリップボードを読み、結果をクリップボードに戻す）→ ブラウザに戻って **Paste & fill**（ブラウザがクリップボードの読み取りを許さない場合は、下の枠を長押しして貼り付けてからもう一度タップ）。
+
+**安全性**
+
+* サーバーは **127.0.0.1 のみ**で待ち受け、`Host` ヘッダーを確認し、すべてのリクエストに**秘密トークン**（`~/.config/termux-grok/form.json`、権限 600）を要求します。1 MB まで、同時に 1 フォーム、30 分使わないと自動停止（`--idle`）。`form bookmarklet --rotate` で新しいトークンを作れます（古いブックマークは使えなくなります）。
+* **プロフィールは xAI に送られます**（フォームのラベル・選択肢・現在の値と一緒に）。**送らないもの**: プロフィールのパスワード行、パスワード欄、ページの URL。ログには件数とラベルだけを出し、値は出しません。
+* `form` モードでは**パスワードは入力しません**（オプトインもなし）。値がページから見える JavaScript を通ることになるためで、ブラウザのパスワードマネージャーの方が安全です。`screen do --allow-passwords` は従来通りです。
+* 送信も購入もしません。同意・規約のチェックは必ずあなたに残します。
+
+**どこで動くか（調査結果。スマホ実機では未テスト）**
+
+* **Android の Chrome**: Chrome 142 から、公開 `https://` ページが初めて localhost を呼ぶと「ローカルネットワーク上のデバイスへのアクセス」の確認が出ます（Chrome 145 以降は *loopback* の許可）。サイトごとに一度許可してください。`http://` のページからは localhost に届かないので、コピー / 貼り付けモードになります。古い Private Network Access の事前確認（`Access-Control-Allow-Private-Network: true`）にも応答します。
+* **Android の Brave**: 同じ許可の確認が出ます（Brave 1.88 以降、*Localhost access*）。設定 → サイトの設定 → *Localhost access* でも設定できます。Brave Shields のフィルターがサイトによって localhost へのリクエストを止めることがあります → 許可するか、コピー / 貼り付けモードを使ってください。
+* **Android でのブックマークレットの起動**: アドレスバーで名前を入力して出る候補からのみ。ブックマーク一覧から開くとページと切り離されて動かず、`javascript:` をアドレスバーに貼ると `javascript:` の部分が消えます。
+* **Content-Security-Policy**（`connect-src`）で `http://127.0.0.1` を許可していないページではリクエストが止まります → コピー / 貼り付けモード。ブックマークレット自体を止める CSP もまれにあり、その場合は `screen do` を使ってください。
+
+**既知の制限**: 別オリジンの iframe や closed shadow DOM の中の欄は見えません。本物の入力欄でない独自部品（`<div>` で作ったプルダウンなど）には入力できません。ブックマークレットの実行中はトークンがページのスクリプトから見えるため、悪意あるページが `form serve` の起動中にそれを再利用できる可能性があります（得られるのはそのページのフォームに合うプロフィール値で、フォームを入力すれば渡る情報と同じです）。気になる場合は `--rotate` してください。Grok が検査で認められない形に変えた値（プロフィールにかなしかない名前のローマ字など）は拒否され「要対応」に出ます。テスト用フォームと jsdom のテストは合成データです。
+
+### 予備: `screen do`
 
 ```sh
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" --dry-run
@@ -567,6 +661,8 @@ total 8.37s
 ### Grok API の使い方
 
 `termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`。`screen do` は専用の高速な既定モデルを使います。[速度](#速度-screen-do)参照）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ・選んだローカルプロフィールのテキスト（と `--url-hint` があればクエリを除いたページURL）を送り、検証済みのJSON操作のバッチを受け取って `rish` で実行します。`otp` は一切APIに接続しません。
+
+`form`（v0.2.0）は `POST https://api.x.ai/v1/chat/completions` を `response_format: {type: json_schema, strict: true}` で呼び、対応表（`fills: [{ref, action: set|select|check, value}]`、`unmapped`）だけを受け取ります。既定モデルは推論なしの `grok-4.3`（`--model` または `XAI_FORM_MODEL`）。答えはページに渡す前にスマホ側で検査します。
 
 ### 速度: `screen do`
 

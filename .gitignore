@@ -17,3 +17,6 @@ dump-*.html
 # real local profile (the shipped example is profile.example)
 profile
 profiles/
+
+# jsdom for tests/js
+node_modules/

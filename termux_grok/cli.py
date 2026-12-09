@@ -492,6 +492,137 @@ def cmd_ntp(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------- form (v0.2.0)
+BOOKMARK_NAME = "tgfill"
+
+
+def _form_profile(a):
+    from . import profiles
+    if getattr(a, "no_profile", False):
+        return None, None
+    try:
+        return profiles.choose_profile(a.profile)
+    except profiles.ProfileCancelled:
+        raise SystemExit("cancelled (no profile chosen)")
+
+
+def _form_confirm(a, label) -> bool:
+    from .form import privacy_notice
+    print(privacy_notice(label), file=sys.stderr)
+    if a.yes:
+        return True
+    try:
+        return input("Continue? [y/N] ").strip().lower() == "y"
+    except EOFError:
+        return False
+
+
+def _form_done(a, summary: str) -> None:
+    if getattr(a, "no_vibrate", False):
+        return
+    from .agent import notify_finished
+    notify_finished(summary)
+
+
+def cmd_form_bookmarklet(a) -> int:
+    from . import form
+    cfg = form.load_config(create=True, rotate=a.rotate, port=a.port)
+    bm = form.build_bookmarklet(cfg["token"], cfg["port"])
+    out = os.path.expanduser(a.out or form.BOOKMARKLET_PATH)
+    form._write_private(out, bm + "\n")
+    copied = False if a.no_copy else form.clipboard_set(bm)
+    if a.print:
+        print(bm)
+    err = lambda s: print(s, file=sys.stderr)
+    err(f"bookmarklet: {len(bm)} characters, saved to {out} (chmod 600; it contains your token, keep it private)")
+    err("copied to the clipboard" if copied else
+        "not copied (no termux-clipboard-set): open the file and copy it, or use --print")
+    if a.rotate:
+        err("NEW token: the old bookmarklet no longer works; replace the bookmark's URL.")
+    err(f"""
+Register it in Brave (or Chrome) once:
+  1. Open any page, tap the star / "Add bookmark" (Brave: ⋮ menu -> ☆).
+  2. Edit that bookmark: Name = {BOOKMARK_NAME}   URL = long-press, Paste (replace everything).
+  3. Save.
+Use it on a form:
+  1. In Termux: termux-grok form serve   (keep it running)
+  2. In Brave, on the form page: tap the address bar, type {BOOKMARK_NAME}, tap the bookmark suggestion
+     (the one with the star). Opening it from the bookmarks list does NOT work.
+  3. The first time, allow "local network / localhost access" if the browser asks.""")
+    return 0
+
+
+def cmd_form_serve(a) -> int:
+    from . import form
+    cfg = form.load_config(port=a.port)
+    if not cfg.get("token"):
+        raise SystemExit("no token yet: run `termux-grok form bookmarklet` first and register the bookmark")
+    label, text = _form_profile(a)
+    if not _form_confirm(a, label):
+        print("cancelled", file=sys.stderr)
+        return 1
+    mapper = form.make_mapper(text, model=a.model)
+
+    def report(r: dict) -> None:
+        needs = r.get("needs") if isinstance(r.get("needs"), list) else []
+        msg = (f"filled {int(r.get('filled') or 0)}, skipped {int(r.get('skipped') or 0)}, "
+               f"needs you {len(needs)}")
+        print(f"  page: {msg}", file=sys.stderr, flush=True)
+        for n in needs[:30]:
+            print(f"    needs you: {str(n)[:80]}", file=sys.stderr)
+        _form_done(a, "termux-grok form: " + msg)
+
+    port = cfg["port"]
+    try:
+        srv = form.FormServer(port, cfg["token"], mapper, on_report=report)
+    except OSError as e:
+        raise SystemExit(f"cannot listen on 127.0.0.1:{port} ({e}); is another `form serve` running? "
+                         "Use --port (and run `form bookmarklet --port N` again)")
+    print(f"termux-grok form serve: listening on 127.0.0.1:{srv.port} (this phone only), profile "
+          f"{label or '(none)'}. Tap the bookmarklet on a form. Ctrl+C to stop.", file=sys.stderr, flush=True)
+    if a.idle:
+        print(f"It stops by itself after {a.idle:g} minutes without a request (--idle 0: never).",
+              file=sys.stderr, flush=True)
+    why = form.serve_until_idle(srv, a.idle)
+    if why == "idle":
+        print("form serve: stopped (idle). Start it again when you need it.", file=sys.stderr)
+    return 0
+
+
+def cmd_form_map(a) -> int:
+    from . import form
+    if a.input in (None, "clipboard"):
+        raw = form.clipboard_get()
+        if raw is None:
+            raise SystemExit("no termux-clipboard-get (pkg install termux-api); use --in FILE or --in -")
+    elif a.input == "-":
+        raw = sys.stdin.read()
+    else:
+        with open(os.path.expanduser(a.input), encoding="utf-8") as f:
+            raw = f.read()
+    try:
+        schema = form.sanitize_schema(json.loads(raw))
+    except ValueError:
+        raise SystemExit("the clipboard / input is not form data from the bookmarklet "
+                         "(tap 'Copy form data' in the page first)")
+    label, text = _form_profile(a)
+    if not _form_confirm(a, label):
+        print("cancelled", file=sys.stderr)
+        return 1
+    print(f"form: {len(schema['fields'])} field(s); asking Grok…", file=sys.stderr, flush=True)
+    v = form.make_mapper(text, model=a.model)(schema)
+    print(form.summarize(v), file=sys.stderr)
+    out = json.dumps({"tg": 1, "mapping": v.mapping()}, ensure_ascii=False)
+    if a.print:
+        print(out)
+    if form.clipboard_set(out):
+        print("The result is on the clipboard: go back to the browser and tap 'Paste & fill'.", file=sys.stderr)
+    elif not a.print:
+        print(out)
+    _form_done(a, f"termux-grok form map: {len(v.fills)} to fill")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="termux_grok", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
@@ -629,6 +760,34 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(fn=cmd_screen_do)
     pr = ss.add_parser("profiles", help="list profile names (never their contents)")
     pr.set_defaults(fn=cmd_screen_profiles)
+
+    fm = sub.add_parser("form", help="fill a web form in Brave/Chrome with a bookmarklet + local server (v0.2.0)",
+                        description="Bookmarklet reads the form, Grok maps it to your profile (JSON only), "
+                                    "tested code in the page fills it. Never submits.")
+    fs = fm.add_subparsers(dest="form_cmd", required=True)
+    fb = fs.add_parser("bookmarklet", help="make the bookmarklet (with your secret token) and copy it")
+    fb.add_argument("--port", type=int, help=f"port of `form serve` (default {8765}; saved)")
+    fb.add_argument("--rotate", action="store_true", help="new token; the old bookmarklet stops working")
+    fb.add_argument("--out", metavar="FILE", help="where to save it (default ~/.config/termux-grok/bookmarklet.txt)")
+    fb.add_argument("--print", action="store_true", help="also print it on stdout")
+    fb.add_argument("--no-copy", action="store_true", help="do not copy it to the clipboard")
+    fb.set_defaults(fn=cmd_form_bookmarklet)
+    fv = fs.add_parser("serve", help="local server for the bookmarklet (127.0.0.1 only)")
+    fm2 = fs.add_parser("map", help="copy/paste mode: map form data from the clipboard, put the result back")
+    for x in (fv, fm2):
+        x.add_argument("--profile", metavar="NAME", help="profile name (default: the only one, or a chooser)")
+        x.add_argument("--no-profile", action="store_true", help="send no profile (nothing will be filled)")
+        x.add_argument("--yes", action="store_true", help="skip the privacy notice")
+        x.add_argument("--model", metavar="NAME", help="Grok model (default grok-4.3, or $XAI_FORM_MODEL)")
+        x.add_argument("--no-vibrate", action="store_true", help="no vibration / toast when done")
+    fv.add_argument("--port", type=int, help="port (default: the one saved by `form bookmarklet`)")
+    fv.add_argument("--idle", type=float, default=30, metavar="MIN",
+                    help="stop after MIN minutes without a request from the bookmarklet (default 30; 0 = never)")
+    fv.set_defaults(fn=cmd_form_serve)
+    fm2.add_argument("--in", dest="input", metavar="FILE|-|clipboard",
+                     help="form data from a file, stdin (-) or the clipboard (default)")
+    fm2.add_argument("--print", action="store_true", help="also print the result on stdout")
+    fm2.set_defaults(fn=cmd_form_map)
 
     i = sub.add_parser("install-share", help="install the Android Share-to-Termux helper (~/bin/termux-url-opener)")
     i.add_argument("--dir", default="~/bin", help="install directory (default ~/bin)")

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="utf-8"><title>お客様情報の入力</title>
+<style>.row{display:flex;flex-direction:column-reverse}.gone{display:none}</style></head>
+<body>
+<!-- Synthetic test form with generic names. Labels come AFTER their fields in the source and are shown
+     above them by CSS (column-reverse), like the form that broke the label-by-position guess. -->
+<header><a href="#back">ショップへ戻る</a><h1>お客様情報の入力</h1></header>
+<form id="order" action="#done">
+  <div class="row"><input id="name" name="name" type="text" required><label for="name">お名前</label><span>*</span></div>
+  <div class="row"><input name="kana" type="text"><span class="lbl">フリガナ</span></div>
+  <div class="row"><input name="email" type="email" autocomplete="email"><span>メールアドレス</span><span>必須</span></div>
+  <div class="row"><input name="email2" type="email"><span>メールアドレス（確認用）</span></div>
+  <div class="row"><input id="zip" name="zip" maxlength="7" inputmode="numeric" placeholder="1234567"><label for="zip">郵便番号</label></div>
+  <div class="row"><select id="pref" name="pref">
+    <option value="">選択してください</option>
+    <option value="p13a">東京(23区内)</option>
+    <option value="p13b">東京(23区外)</option>
+    <option value="p27">大阪</option>
+  </select><label for="pref">都道府県</label></div>
+  <div class="row"><input name="city"><label>市区町村</label></div>
+  <div class="row"><input name="addr2"><label>それ以降の住所</label></div>
+  <div class="row"><input name="tel" type="tel" maxlength="11"><label>電話番号</label></div>
+  <div class="row"><input name="pw" type="password" value="hunter2"><label>パスワード</label></div>
+  <fieldset><legend>性別</legend>
+    <label><input type="radio" name="sex" value="m">男性</label>
+    <label><input type="radio" name="sex" value="f">女性</label>
+  </fieldset>
+  <div class="row"><label><input type="checkbox" name="agree" required>利用規約に同意する</label></div>
+  <div class="row gone"><input name="hidden_one"><label>非表示</label></div>
+  <input type="hidden" name="csrf" value="x">
+  <button type="submit">確認画面へ</button>
+</form>
+<script>
+  // the shop's own postal-code lookup: fills prefecture and city a moment after a 7-digit code
+  window.submits = 0;
+  document.getElementById('order').addEventListener('submit', function (e) { e.preventDefault(); window.submits++; });
+  document.getElementById('zip').addEventListener('input', function () {
+    var z = this.value;
+    if (/^\d{7}$/.test(z)) {
+      setTimeout(function () {
+        var p = document.getElementById('pref'); p.value = 'p13a'; p.dispatchEvent(new Event('change', {bubbles: true}));
+        var c = document.querySelector('[name=city]'); c.value = '千代田区'; c.dispatchEvent(new Event('input', {bubbles: true}));
+      }, 50);
+    }
+  });
+</script>
+</body>
+</html>
