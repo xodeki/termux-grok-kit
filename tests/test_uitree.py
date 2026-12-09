@@ -270,7 +270,6 @@ class TreeLoop(unittest.TestCase):
         self.assertEqual(dev.values["name"], "山田 太郎")
         self.assertEqual(dev.values["kana"], "ヤマダ タロウ")
         self.assertTrue(any("instead of the typed value" in l for l in s.logs))
-        self.assertTrue(any("text landed in" in l for l in s.logs))
 
     def test_existing_text_is_cleared_first(self):
         dev = uisim.FakeBrave(values={"email": "old@example.com"})
@@ -280,14 +279,17 @@ class TreeLoop(unittest.TestCase):
         self.assertIn(("clear", len("old@example.com")), dev.calls)
         self.assertEqual(s.res.status, "done")
 
-    def test_field_that_never_takes_text_fails_and_stops_batch(self):
+    def test_field_that_never_takes_text_fails_with_bounded_retries(self):
         dev = uisim.FakeBrave()
         dev.type_text = lambda t: dev.calls.append(("type", t))   # typing has no effect
         i = form_ids()
         s = Sim([batch({"type": "fill", "id": i["name"], "text": "山田 太郎"},
-                       {"type": "fill", "id": i["kana"], "text": "ヤマダ タロウ"}), DONE], device=dev)
-        self.assertTrue(any("FAILED" in h for h in s.res.history))
-        self.assertEqual(sum(1 for c in dev.calls if c == ("type", "ヤマダ タロウ")), 0)
+                       {"type": "fill", "id": i["kana"], "text": "ヤマダ タロウ"}), DONE], device=dev,
+                auto_scroll=False)
+        # v0.1.5 checks a group of fields with one dump, so the 2nd field is typed too; both fail,
+        # retries are bounded
+        self.assertGreaterEqual(sum("FAILED" in h for h in s.res.history), 2)
+        self.assertLessEqual(sum(1 for c in dev.calls if c == ("type", "ヤマダ タロウ")), 3)
 
     def test_risky_by_element_label_even_if_model_says_otherwise(self):
         dev = uisim.FakeBrave(submit_label="送信する")

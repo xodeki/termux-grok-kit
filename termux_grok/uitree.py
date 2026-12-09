@@ -72,6 +72,15 @@ class Node:
         return any(h in c for h in _EDIT_HINTS) or c.endswith("edit") or ".edit" in c
 
     @property
+    def is_select(self) -> bool:
+        return "spinner" in self.cls.lower()
+
+    @property
+    def is_buttonish(self) -> bool:
+        c = self.cls.lower()
+        return any(k in c for k in ("button", "checkbox", "radio", "switch", "spinner", "toggle"))
+
+    @property
     def is_webview(self) -> bool:
         return self.cls.lower().endswith("webview")
 
@@ -147,6 +156,7 @@ class Element:
     key: tuple
     position: str = "visible"   # visible | above | below
     in_webview: bool = False
+    required: bool = False
 
     @property
     def center(self) -> tuple[int, int]:
@@ -191,7 +201,12 @@ class UiTree:
 
     @property
     def fields(self) -> list[Element]:
+        """Text inputs (EditText); see inputs for selects too."""
         return [e for e in self.elements if e.kind == "field"]
+
+    @property
+    def inputs(self) -> list[Element]:
+        return [e for e in self.elements if e.kind in ("field", "select")]
 
     @property
     def ids(self) -> set[int]:
@@ -253,7 +268,8 @@ def _is_noise(t: str) -> bool:
     return t.strip().lower() in _NOISE or len(t.strip()) == 0
 
 
-def _field_label(nodes: list[Node], idx: int, prev_field_order: int, f: Node) -> str:
+def _field_label(nodes: list[Node], idx: int, prev_field_order: int, f: Node,
+                 used: set | None = None, req: list | None = None) -> str:
     """Label for an input.
 
     content-desc on the node first. Native apps: the hint (that is how they label
@@ -264,22 +280,46 @@ def _field_label(nodes: list[Node], idx: int, prev_field_order: int, f: Node) ->
     fh = max(60, f.bounds[3] - f.bounds[1])
     between = []
     for n in nodes[prev_field_order + 1: f.order]:
-        if n.is_edit or n.clickable or n.in_webview != f.in_webview:
+        # <label> elements are clickable in Chromium; only real buttons/checkboxes are skipped
+        if n.is_edit or n.is_select or n.is_buttonish or n.in_webview != f.in_webview:
+            continue
+        if n.children and n.clickable and not (n.text or n.desc):
             continue
         t = n.text or n.desc
-        if not t or _is_noise(t) or n.is_webview:
+        if not t or n.is_webview:
             continue
         nl, nt, nr, nb = n.bounds
         above = nb <= f.bounds[1] + 8 and f.bounds[1] - nb <= 4 * fh
         left = nr <= f.bounds[0] + 8 and abs((nt + nb) // 2 - f.center[1]) <= fh
-        if above or left:
-            between.append(_clean(t, 40))
+        if not (above or left):
+            continue
+        if _is_noise(t):
+            if req is not None and t.strip().lower() in ("*", "＊", "必須", "required"):
+                req.append(True)
+            continue
+        if t.strip().endswith(("*", "＊", "必須")) and req is not None:
+            req.append(True)
+        between.append((_clean(t.strip().rstrip("*＊").strip() or t, 40), nt, nb, n.order))
+    # the label block: the text nearest above the field plus anything directly attached to it
+    # (a description / example line), but not a heading or another field's text further up
+    block = []
+    if between:
+        gap = max(24, fh // 4)
+        block = [between[-1]]
+        for c in reversed(between[:-1]):
+            if c[2] >= block[0][1] - gap:
+                block.insert(0, c)
+            else:
+                break
+        block = block[:2]
+        if used is not None:
+            used.update(c[3] for c in block)
     if own:
         label = own
     elif f.hint and not f.in_webview:
         label = f.hint
     else:
-        label = " / ".join(between[-2:]) or f.hint
+        label = " / ".join(c[0] for c in block) or f.hint
     if not label:
         # geometric fallback: nearest text above that overlaps horizontally
         best, dist = "", 10 ** 9
@@ -330,30 +370,38 @@ def build_tree(xml: str, screen_w: int, screen_h: int) -> UiTree:
 
     prev = -1
     fields: list[Element] = []
+    label_nodes: set = set()
     for i, n in enumerate(nodes):
-        if not n.is_edit:
+        if not (n.is_edit or n.is_select):
             continue
         if n.area <= 0 or not n.enabled or n.rid.split("/")[-1] in _BROWSER_CHROME_IDS:
             prev = n.order
             continue
-        label = _field_label(nodes, i, prev, n)
+        req: list = []
+        label = _field_label(nodes, i, prev, n, label_nodes, req)
         prev = n.order
-        value = n.text
+        kind = "select" if n.is_select else "field"
+        value = n.text if n.is_edit else (n.text or _descendant_text(n, 1))
         hint = _clean(n.hint)
         if value and hint and value == n.hint:
             value = ""   # some versions expose the placeholder as text when empty
         rid = n.rid.split("/")[-1] if n.rid else ""
-        fields.append(Element(0, "field", label, value, hint, rid, n.password, n.bounds,
-                              n.focused, False, make_key("field", rid, label), position(n), n.in_webview))
+        fields.append(Element(0, kind, label, value, hint, rid, n.password, n.bounds,
+                              n.focused, False, make_key(kind, rid, label), position(n), n.in_webview,
+                              bool(req)))
         if len(fields) >= MAX_FIELDS:
             break
 
     buttons: list[Element] = []
     seen_bounds = set()
     for n in nodes:
-        if n.is_edit or not n.enabled or n.area <= 0:
+        if n.is_edit or n.is_select or not n.enabled or n.area <= 0:
             continue
         if not (n.clickable or n.checkable):
+            continue
+        if n.order in label_nodes and not n.is_buttonish:
+            continue   # a field's <label>, not a button
+        if n.parent is not None and n.parent.is_select:
             continue
         if n.is_webview or n.area >= 0.6 * screen_w * screen_h:
             continue
@@ -365,7 +413,7 @@ def build_tree(xml: str, screen_w: int, screen_h: int) -> UiTree:
         if n.bounds in seen_bounds:
             continue
         seen_bounds.add(n.bounds)
-        kind = "check" if n.checkable else "button"
+        kind = ("radio" if "radio" in n.cls.lower() else "check") if n.checkable else "button"
         rid = n.rid.split("/")[-1] if n.rid else ""
         buttons.append(Element(0, kind, label, "", "", rid, False, n.bounds, n.focused, n.checked,
                                make_key(kind, rid, label), position(n), n.in_webview))
@@ -379,13 +427,22 @@ def build_tree(xml: str, screen_w: int, screen_h: int) -> UiTree:
     return UiTree(nodes, merged, screen_w, screen_h, viewport, has_web)
 
 
-def format_elements(tree: UiTree) -> str:
-    """Numbered element list for the prompt (top to bottom)."""
+def format_element(e: Element) -> str:
+    s = f"[{e.id}] {e.kind}"
+    if e.label:
+        s += f' "{e.label}"'
+    if e.required:
+        s += " required"
+    if e.kind == "select":
+        s += f' value="{_clean(e.value, 40)}"' if e.value else " (nothing chosen)"
+    return s
+
+
+def format_elements(tree: UiTree, status: dict | None = None) -> str:
+    """Numbered element list for the prompt (top to bottom). status: id -> note from the ledger."""
     lines = []
     for e in tree.elements:
-        s = f"[{e.id}] {e.kind}"
-        if e.label:
-            s += f' "{e.label}"'
+        s = format_element(e)
         if e.kind == "field":
             if e.is_password:
                 s += " PASSWORD"
@@ -397,12 +454,14 @@ def format_elements(tree: UiTree) -> str:
                 s += f' hint="{e.hint}"'
             if e.focused:
                 s += " focused"
-        if e.kind == "check":
+        if e.kind in ("check", "radio"):
             s += " checked" if e.checked else " unchecked"
         if e.rid:
             s += f" id={_clean(e.rid, 30)}"
         if e.position != "visible":
             s += f" ({e.position} the visible area)"
+        if status and status.get(e.id):
+            s += f" [{status[e.id]}]"
         lines.append(s)
     return "\n".join(lines)
 

@@ -368,10 +368,12 @@ def cmd_screen_do(a) -> int:
         dump_ui = getattr(device, "dump_ui", None)
         capture = None if observe else shizuku.screencap_png
     executor = device
+    if device is not None and hasattr(device, "save_clipboard"):
+        device.save_clipboard()   # all text goes in by paste; your clipboard is put back at the end
     try:
         res = agent.run_agent(
             a.goal, client=client, observe=observe, capture=capture, dump_ui=dump_ui, executor=executor,
-            use_tree=not a.no_ui_tree, verify=not a.no_verify,
+            use_tree=not a.no_ui_tree, verify=not a.no_verify, auto_scroll=not a.no_auto_scroll,
             secrets=secrets, allow_passwords=a.allow_passwords,
             profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
             action_delay=a.action_delay, max_batch=a.max_batch, keyboard_limit=a.keyboard_limit,
@@ -383,6 +385,8 @@ def cmd_screen_do(a) -> int:
         )
     finally:
         if device is not None:
+            if hasattr(device, "restore_clipboard"):
+                device.restore_clipboard()
             device.close()
     t = res.timings
     if t:
@@ -502,7 +506,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "Stops and asks y/N before anything that submits, sends or buys.",
     )
     d.add_argument("goal", help='what to do, e.g. "抽選応募フォームを入力して。送信は押さないで"')
-    d.add_argument("--max-steps", type=int, default=15, help="step limit (default 15)")
+    d.add_argument("--max-steps", type=int, default=30,
+                   help="step limit (default 30; screens the CLI only scrolls past without asking Grok "
+                        "count too)")
     d.add_argument("--dry-run", action="store_true", help="plan the next action and print it; execute nothing")
     d.add_argument("--yes", action="store_true",
                    help="skip the privacy notice only; submit/purchase confirmations are never skipped")
@@ -517,6 +523,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "is not resized by it; targets below are scrolled to or the keyboard is hidden (default 0.55)")
     d.add_argument("--no-ui-tree", action="store_true",
                    help="do not read the UI tree (uiautomator); Grok answers with screenshot coordinates only")
+    d.add_argument("--no-auto-scroll", action="store_true",
+                   help="do not scroll through the whole page; Grok sees only the current screen and may end "
+                        "the run with 'done' at any time (v0.1.4 behaviour)")
     d.add_argument("--no-verify", action="store_true",
                    help="do not read each field back after typing (faster, less safe)")
     d.add_argument("--allow-passwords", action="store_true",

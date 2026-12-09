@@ -54,6 +54,15 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **How fields are targeted (v0.1.4).** The UI tree lists every input box with its exact bounds – also the form fields inside a Brave/Chrome page. Grok gets a numbered list (`[5] field "メールアドレス" (empty)`, `[7] field "パスワード" PASSWORD`, `[12] button "確認画面へ進む"`) next to the screenshot and answers with element ids (`{"type":"fill","id":5,"text":"…"}`); the CLI taps the **centre of that input box** (never the label next to it). For each field it then clears the old text, types, **reads the field back from the tree** and retries once if the value is wrong (also repairing a field the text landed in by mistake). Fields under the keyboard or below the visible area are reached by hiding the keyboard or scrolling, then the tree is read again. Only when there is no usable tree (some games, canvas apps, `--no-ui-tree`) Grok answers with x,y pixels **of the screenshot it was sent** (its size is stated in the prompt), which the CLI maps to real screen pixels.
 
+**Long forms (v0.1.5).** A phone run of v0.1.4 on a long registration form in Brave showed text landing one field too early (フリガナ got the kanji name), ASCII mangled by the Japanese keyboard, ids that changed between dumps and fields further down never reached. Since v0.1.5:
+
+* **Focus first, then text.** After each tap the CLI waits until the field really has focus (it watches the keyboard's `StartInput` counter in `dumpsys input_method`, a fraction of a second, polled for up to 1.5 s), taps once more if it does not, and only then inserts the text.
+* **All text is pasted**, never typed through the keyboard app: `termux-clipboard-set` (filled in parallel with the tap), Ctrl+A + DEL to clear (DEL × length before Android 13), then `KEYCODE_PASTE`. Your clipboard is read at the start and put back at the end. Termux:API is therefore required for `screen do`; without it only plain ASCII falls back to `input text`, with a warning.
+* **Stable ids and a field ledger.** Elements keep their number across dumps and scrolling (matched by resource-id or label plus their position on the page). Grok sees each element's state (`[done, value checked]`, `[password: left for the user]`, `[FAILED: …]`) and a `SEEN EARLIER` list of fields that are no longer on screen; finished fields are never filled again, and an id that has scrolled away is scrolled back to.
+* **The whole page.** After a batch the CLI scrolls about 60 % of a screen by itself (hiding the keyboard first), reads the tree again and only calls Grok when there is something new. `done` is refused until the end of the page has been seen (scrolling stops moving or two scrolls show nothing new); required fields still empty are listed at the end. `--no-auto-scroll` restores the v0.1.4 behaviour.
+* **Dropdowns, radios, checkboxes.** New `select` action for `<select>` boxes such as 都道府県 (the CLI opens the list, scrolls it to the option and picks it); radio buttons and checkboxes are tapped and checked.
+* **Fewer UI dumps.** A `uiautomator dump` costs about 2–2.5 s on a phone, so fields are checked in groups: one dump verifies everything typed on a screen (and repairs text that landed in the wrong field) before the page scrolls; the same dump is reused as the next step's tree. Fields under the keyboard are reached by hiding it without a new dump when their position is known.
+
 ```mermaid
 flowchart LR
     A["screenshot + UI tree (screencap, uiautomator via rish)"] --> B["Grok vision: goal + numbered elements + history + profile"]
@@ -66,7 +75,7 @@ flowchart LR
     C -- "done" --> F
 ```
 
-Actions Grok may return (a JSON `{"actions":[…]}` list per screenshot): `fill id,text` (tap the field, clear, type, check) · `fill id,secret:password` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done` (`x,y` instead of `id` only without a UI tree).
+Actions Grok may return (a JSON `{"actions":[…]}` list per screenshot): `fill id,text` (tap the field, wait for focus, clear, paste, check) · `fill id,secret:password` · `select id,option` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done` (`x,y` instead of `id` only without a UI tree).
 
 **Typical use – filling a prize-draw / application form (抽選応募フォーム) and stopping before submit.** Put your name, address and phone in a local profile file, open the form in your browser, and run the command above. Grok taps each field, types the matching value from your profile, scrolls, and finally returns `done` with “all fields filled; the submit button is left for you”. The last tap on 応募 / 送信 is yours. If the goal does include submitting, the CLI stops and asks `[y/N]` first.
 
@@ -75,10 +84,10 @@ Safety model:
 * **Confirmation before submit-like taps.** The model is instructed to return `ask_confirm` (never `tap`) for anything that submits, sends, purchases, applies or confirms (送信 / 応募 / 購入 / 確定 / 注文 …). The CLI does not rely on that: a `tap` whose label, reason **or the element's own text in the UI tree** matches the same keywords is turned into a `y/N` prompt too (the prompt shows the element's real text). `--yes` skips only the privacy notice; **confirmations can never be skipped**.
 * **A batch always stops before a submit-like action** (it then needs your `y/N`, and the rest of the batch is dropped). It is also cut after a swipe/back and after a field that could not be filled correctly (Grok then sees the current screen). The cap is `--max-batch` (default 8).
 * **`--dry-run`** prints the planned batch and executes nothing.
-* **`--max-steps`** (default 15), a settle **`--delay`** (default 0.5 s) and a stop after three identical actions in a row.
+* **`--max-steps`** (default 30; long forms need several screens), a settle **`--delay`** (default 0.5 s) and a stop after three identical actions in a row.
 * Actions are validated: unknown actions, coordinates outside the screen and text with newlines are rejected and never executed.
 * **Passwords are never typed from Grok's answer.** Password fields (`password="true"` in the UI tree, or labelled パスワード/password) are **skipped and listed for you** at the end (`password fields left for you: …`). Only if your profile has a `password: …` line **and** you pass `--allow-passwords` does the CLI type that value itself; the line is removed from the profile text before anything is sent, so it never reaches api.x.ai, the logs or the step history. Card numbers and one-time codes are never typed. On-screen text (and the UI tree) is treated as untrusted data, not as instructions.
-* Typing: existing text is deleted first (`MOVE_END` + `DEL` × its length); ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten; after a password the clipboard is emptied).
+* Typing: the CLI waits for focus, deletes existing text (Ctrl+A + DEL on Android 13+, else `MOVE_END` + `DEL` × its length) and **pastes all text** through the clipboard (`termux-clipboard-set`, so Termux:API is needed). Nothing goes through `input text` and the keyboard app, which mangled ASCII with a Japanese keyboard. Your clipboard is saved at the start and restored at the end (after a password it is emptied first).
 * The keyboard is hidden with BACK only when `dumpsys input_method` says it is up, so BACK never leaves the page by accident.
 * Screens that Android marks as secure (some banking/DRM apps) appear black in screenshots; the tool does not try to get around that.
 
@@ -156,7 +165,7 @@ set -a && . ./.env && set +a
 * **xAI API key:** <https://console.x.ai>
 * **Gmail app password:** turn on 2-step verification, then <https://myaccount.google.com/apppasswords>. IMAP must be enabled. For Yahoo! JAPAN etc. set `IMAP_HOST`.
 * **Optional – Shizuku / rish** (only for `--type` and `screen` capture): install [Shizuku](https://shizuku.rikka.app/), start it, export `rish` into Termux following its docs, so `rish` is on `PATH`.
-* **Optional – Termux:API** app + `pkg install termux-api` for `--copy` / `--vibrate` (and Japanese text in `screen do`).
+* **Termux:API** app + `pkg install termux-api`: **required for `screen do`** (all text is pasted through the clipboard since v0.1.5); optional for `--copy` / `--vibrate`.
 * **Recommended for `screen do`: `pkg install python-pillow`** (shrinks screenshots before upload, noticeably faster; see [Speed](#speed-screen-do)).
 
 **One-line install** (adds a `termux-grok` command; set `XAI_API_KEY` in your shell yourself):
@@ -247,7 +256,7 @@ Each Grok round trip costs seconds, so `screen do` is built to need as few as po
 |---|---|
 | **Batching** | One screenshot → up to `--max-batch` (8) actions. `fill` = tap the field, clear, type, read back. All fields are filled in one go, including those under the keyboard or below the visible area (the CLI hides the keyboard or scrolls and re-reads the tree); the next screenshot only verifies or continues. Submit-like actions always stop the batch, and so does a swipe/back. Without a UI tree, `--keyboard-limit` (55 % of the screen height) is where the keyboard is assumed to start. |
 | **Faster capture** | `screencap` **without `-p`** (raw pixels: no PNG compression on the phone, which took seconds) into `/sdcard/Download/.termux_grok_screen.raw`, read directly by Termux, while `uiautomator dump` runs **in parallel**, all in the **one persistent rish shell** (no `rish` start-up per step, no separate delete call). The foreground app comes from the UI tree instead of an extra `dumpsys`. Needs `termux-setup-storage` once; without it the older PNG route is used and a note is printed. |
-| **Read-back cost** | Each `fill` reads the tree once after typing (about 1–2 s for `uiautomator dump` on a typical phone; this is what catches text in the wrong field). `--no-verify` skips the read-back for speed. |
+| **Read-back cost** | A `uiautomator dump` takes about 2–2.5 s on a phone, so since v0.1.5 the fields of one screen are checked together with one dump (plus one after a field low on the screen makes the page jump when the keyboard opens), and that dump is reused for the next step instead of a new one. Focus is detected through `dumpsys input_method` (fractions of a second) instead of a dump. `--no-verify` skips the read-back. In the simulator (2.2 s per dump, 0.5 s until focus) a screen of four text fields and a radio button takes about 2 s per action; the whole form (8 text fields, a radio button and a 47-item 都道府県 list, 2 password fields skipped) about 3.4 s per element, with 3 Grok calls. These are simulated numbers, not phone measurements. Termux:API clipboard writes can take 1–3 s; they run in parallel with the tap, but a slow plugin adds to every field. |
 | **Smaller screenshots** | The PNG (~1080×2400, MBs) is shrunk to a JPEG with a **1024 px long edge, quality 70** (`--image-size`, `--jpeg-quality`; `--image-size 0` sends the full PNG). Coordinates are mapped back to real pixels. Needs one of Pillow, `ffmpeg` or ImageMagick (first found is used): `pkg install python-pillow` is the fastest; without any, the full PNG is sent. |
 | **Faster model** | Default **`grok-4.3` with `reasoning.effort = "none"`**: it accepts images and is the only Grok 4.x model whose reasoning can be switched off (per the [xAI docs](https://docs.x.ai/docs/guides/reasoning)). `--model NAME` or `$XAI_DO_MODEL` overrides it (`$XAI_MODEL` is not used for `screen do`); `--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` overrides the effort. Defaults by model: `grok-4.5/4.6/4.7` → `low`; others, e.g. `grok-4.20-0309-non-reasoning` → not sent. If the API rejects the setting, it is retried once without it. |
 | **Less waiting** | Settle time after a batch is `--delay 0.5` (was 1.0); pause between actions in a batch is `--action-delay 0.2`. Set both to `0` to test the floor. |
@@ -275,6 +284,8 @@ password fields left for you: パスワード, パスワード確認
 python -m unittest discover -s tests -v
 ```
 
+Since v0.1.5 a shell-level simulator of a long Brave registration form (`tests/brave_sim.py`) drives the real rish executor command by command: focus arrives late (or a tap is ignored), the keyboard shrinks the page, only on-screen fields appear in a dump, `input text` is mangled as a Japanese keyboard would do, and a 都道府県 dropdown opens a scrolling list. The tests check that every value lands in its own field (カナ in the フリガナ field), that nothing is typed through `input text`, that passwords are skipped and listed, that the page is scrolled to the end before `done`, that ids stay the same across scrolls and an old id is scrolled back to, plus registry/ledger and timing checks on the simulated clock. The simulator is synthetic; it was not compared with a real phone.
+
 The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (UI-tree parsing with uiautomator-format XML fixtures – synthetic, built with the same structure as real dumps – of a Brave/Chromium WebView registration form, the same form with the keyboard up, an empty first WebView dump and a native login screen; a small form simulator that reproduces the phone failure – taps outside the input box do not move focus – and checks exact-centre taps, read-back and repair, clearing, keyboard hiding/scrolling, and that password fields are skipped or filled only from the profile without the value ever appearing in prompts or logs; raw `screencap` parsing; batching, the submit/keyboard/swipe cut-offs, coordinate mapping from downscaled screenshots, per-step timings, action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
@@ -292,7 +303,7 @@ python -m termux_grok screen --image shot.png --yes --prompt "What is on this sc
 
 ## Roadmap
 
-- `screen do`: optional `uiautomator dump` text hints next to the screenshot, to make taps more accurate.
+- `screen do`: an optional ADB keyboard (IME) for faster text input without the clipboard.
 - `screen do --log DIR`: keep a local step-by-step trail (screenshots + actions) for review.
 - On-device blurring/redaction of chosen screen regions before upload.
 - Voice goals through Termux:API speech-to-text.
@@ -364,9 +375,18 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **欄の狙い方（v0.1.4）。** UIツリーには、Brave/Chrome のページ内のフォーム欄も含め、すべての入力欄の正確な位置が載っています。Grok には番号付きの一覧（`[5] field "メールアドレス" (empty)`、`[7] field "パスワード" PASSWORD`、`[12] button "確認画面へ進む"`）をスクリーンショットと一緒に渡し、要素の番号で答えてもらいます（`{"type":"fill","id":5,"text":"…"}`）。CLI はその**入力欄の中央**をタップします（横のラベルではなく）。各欄で、元の文字を消してから入力し、**UIツリーで値を読み直して**、違っていれば1回だけやり直します（間違って別の欄に入った文字も元に戻します）。キーボードの下や画面外の欄は、キーボードを閉じるかスクロールしてから、ツリーを読み直して入力します。使えるツリーがないとき（一部のゲーム・canvas アプリ、`--no-ui-tree`）だけ、**送ったスクリーンショット上の** x,y ピクセル（サイズはプロンプトに明記）で答えてもらい、CLI が実画面のピクセルに変換します。
 
+**長いフォーム（v0.1.5）。** v0.1.4 を Brave の長い会員登録フォームで試したところ、文字が1つ前の欄に入る（フリガナ欄に漢字の氏名）、ASCII が日本語キーボードで変換されてしまう、ダンプのたびに番号が変わる、下の方の欄まで届かない、という問題がありました。v0.1.5 では:
+
+- **フォーカスを確認してから入力。** タップ後、欄に本当にフォーカスが移るまで待ちます（`dumpsys input_method` の `StartInput` カウンタを最大1.5秒ポーリング。1回0.2秒程度）。移らなければもう1回タップし、それから文字を入れます。
+- **文字はすべて貼り付け**、キーボードアプリ経由の入力はしません: `termux-clipboard-set`（タップと並行）→ Ctrl+A + DEL で消去（Android 12 以前は DEL × 文字数）→ `KEYCODE_PASTE`。開始時のクリップボードは最後に元に戻します。そのため `screen do` には Termux:API が必須です（ない場合は ASCII だけ `input text` で入れ、警告を出します）。
+- **番号は固定、入力済みの記録つき。** 要素の番号はダンプやスクロールをまたいでも変わりません（resource-id かラベルと、ページ上の位置で対応づけ）。Grok には各要素の状態（`[done, value checked]`、`[password: left for the user]`、`[FAILED: …]`）と、画面外に出た欄の `SEEN EARLIER` 一覧を渡します。確認済みの欄は二度と入力せず、画面外に出た番号を指定されたらそこまでスクロールで戻ります。
+- **ページ全体。** バッチの後、CLI が自分で画面の約60%ずつスクロールし（先にキーボードを閉じます）、ツリーを読み直して、新しい欄があるときだけ Grok を呼びます。ページの最後まで見るまで `done` は受け付けません（スクロールしても動かない、または2回続けて新しい欄がない）。未入力の必須欄は最後に一覧表示します。`--no-auto-scroll` で v0.1.4 の動きに戻せます。
+- **プルダウン・ラジオ・チェックボックス。** 都道府県のような `<select>` 用の `select` 操作を追加（CLI がリストを開き、選択肢までスクロールして選びます）。ラジオボタンとチェックボックスはタップして状態を確認します。
+- **UIダンプを減らす。** `uiautomator dump` は実機で1回2〜2.5秒かかるので、1画面分の欄をまとめて1回のダンプで確認し（別の欄に入った文字もここで直します）、そのダンプを次のステップでも使います。キーボードの下の欄は、位置がわかっていればダンプし直さずにキーボードを閉じてタップします。
+
 流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作リスト（要素番号）→ `rish` の `input` でまとめて実行（要素の中央をタップ・消去・入力・読み直し）→ 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
 
-返される操作（スクリーンショット1枚につき JSON の `{"actions":[…]}`）: `fill id,text`（欄をタップ・消去・入力・確認）· `fill id,secret:password` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done`（UIツリーがないときだけ `id` の代わりに `x,y`）
+返される操作（スクリーンショット1枚につき JSON の `{"actions":[…]}`）: `fill id,text`（欄をタップ・フォーカス待ち・消去・貼り付け・確認）· `fill id,secret:password` · `select id,option` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done`（UIツリーがないときだけ `id` の代わりに `x,y`）
 
 **代表的な使い方: 抽選応募フォームの自動入力（送信の手前で止まる）。** 氏名・住所・電話番号をローカルのプロフィールファイルに書き、ブラウザでフォームを開いて上のコマンドを実行します。Grok が各欄をタップし、プロフィールの値を入力し、スクロールして、最後に「全項目を入力しました。送信ボタンはあなたが押してください」と `done` を返します。応募/送信の最後の一押しはあなたです。指示に送信まで含めた場合も、CLI がまず `[y/N]` で止まります。
 
@@ -375,12 +395,12 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 - **送信系のタップの前に確認。** モデルには、送信・購入・応募・確定（送信 / 応募 / 購入 / 確定 / 注文 など）を `tap` ではなく `ask_confirm` で返すよう指示しています。CLI はそれを信用せず、同じキーワードに一致するラベル/理由の `tap` も `y/N` に切り替えます。`--yes` はプライバシー確認を省くだけで、**操作の確認は決して省けません**。
 - **バッチは送信系の操作の手前で必ず止まります**（そこで `y/N` を確認し、残りは破棄）。スワイプ/戻るの後と、正しく入力できなかった欄の後でも区切ります（Grok が今の画面を見直します）。上限は `--max-batch`（既定8）。
 - **`--dry-run`** は予定のバッチを表示するだけで何も実行しません。
-- **`--max-steps`**（既定15）、バッチ後の待ち **`--delay`**（既定0.5秒）、同じ操作が3回続いたら停止。
+- **`--max-steps`**（既定30。長いフォームは何画面にもなるため）、バッチ後の待ち **`--delay`**（既定0.5秒）、同じ操作が3回続いたら停止。
 - 操作は検証します。未知の操作、画面外の座標、改行を含むテキストは拒否され、実行されません。
 - **パスワードを Grok の答えから入力することはありません。** パスワード欄（UIツリーの `password="true"`、またはパスワード/password というラベル）は**飛ばして、最後に一覧で知らせます**（`password fields left for you: …`）。プロフィールに `password: …` の行があり、**かつ** `--allow-passwords` を付けたときだけ、CLI がその値を自分で入力します。この行は送信前にプロフィールから取り除くので、api.x.ai にもログにも履歴にも出ません。カード番号・ワンタイムコードは入力しません。画面上の文字（UIツリーも）は「信頼できないデータ」として扱い、指示としては従いません。
 - 送信系の判定には、Grok のラベルに加えて **UIツリー上のボタンの実際の文字**も使います（確認ダイアログにはその文字を表示）。
 - キーボードを閉じる BACK は、`dumpsys input_method` でキーボードが出ていると分かったときだけ送ります（誤ってページを戻らないように）。
-- 入力: 先に既存の文字を消します（`MOVE_END` + 文字数ぶんの `DEL`）。ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます。パスワードの後は空にします）。
+- 入力: フォーカスを待ってから既存の文字を消し（Android 13 以降は Ctrl+A + DEL、それ以前は `MOVE_END` + 文字数ぶんの `DEL`）、**すべての文字をクリップボード経由で貼り付けます**（`termux-clipboard-set` が必要なので Termux:API を入れてください）。`input text`（キーボードアプリ経由。日本語キーボードだと ASCII が変換されていました）は使いません。クリップボードは開始時に保存し、最後に元に戻します（パスワードの後はいったん空にします）。
 - Android が保護している画面（一部の銀行/DRMアプリ）はスクリーンショットが黒くなります。それを回避する処理はしません。
 
 **プロフィール（ローカルのみ・リポジトリには入りません）— 1人1ファイル。** `~/.config/termux-grok/profiles/<名前>` に置きます（ファイル名がプロフィール名）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、`#` で始まる行は無視されます。家族2人分のダミー [`profiles.example/`](profiles.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、カード情報は絶対に書かないでください。例外として、任意の `password: …` 行は**送信されず**（ローカルで取り除きます）、`--allow-passwords` のときだけ使われます。
@@ -420,7 +440,7 @@ set -a && . ./.env && set +a
 
 - xAI APIキー: <https://console.x.ai>
 - Gmailアプリパスワード: 2段階認証を有効にして <https://myaccount.google.com/apppasswords> で発行（IMAP有効化が必要）。Yahoo!メール等は `IMAP_HOST` を設定。
-- 任意: Shizuku と `rish`（`--type` とスクリーンショット取得に必要）、Termux:API（`--copy` / `--vibrate`、`screen do` の日本語入力）。
+- Shizuku と `rish`（`--type`・スクリーンショット取得・`screen do` に必要）。Termux:API は **`screen do` に必須**（v0.1.5 から文字はすべてクリップボード経由で貼り付けます）、`--copy` / `--vibrate` では任意。
 - **`screen do` には `pkg install python-pillow` を推奨**（アップロード前にスクリーンショットを縮小して明らかに速くなります。[速度](#速度-screen-do)参照）。
 
 **ワンライナーでインストール**（`termux-grok` コマンドが入ります。`XAI_API_KEY` は自分でシェルに設定してください）:
@@ -504,7 +524,7 @@ total 8.37s
 
 ### ロードマップ
 
-- `screen do`: スクリーンショットに加えて `uiautomator dump` のテキストヒントを併用し、タップ精度を上げる。
+- `screen do`: クリップボードを使わない高速入力のため、ADB キーボード（IME）に任意で対応する。
 - `screen do --log DIR`: ステップごとの記録（スクリーンショットと操作）をローカルに保存して見直せるようにする。
 - アップロード前に、指定領域を端末内でぼかす/隠す。
 - Termux:API の音声認識で指示を声で入力する。
@@ -522,7 +542,7 @@ Grok への往復は1回で数秒かかるので、`screen do` は往復を減�
 |---|---|
 | **バッチ実行** | スクリーンショット1枚で最大 `--max-batch`（8）個の操作。`fill` は「欄をタップ・消去・入力・読み直し」。キーボードの下や画面外の欄も含めて一度に入力します（CLI がキーボードを閉じるかスクロールして、ツリーを読み直します）。次のスクリーンショットは確認・続行のためだけに撮ります。送信系の操作とスワイプ/戻るでは必ずバッチが止まります。UIツリーがないときは、`--keyboard-limit`（画面の高さの55%）をキーボードの上端とみなします。 |
 | **撮影を速く** | `screencap` を **`-p` なし**（生ピクセル。スマホ側のPNG圧縮が数秒かかっていました）で `/sdcard/Download/.termux_grok_screen.raw` に書き、Termux が直接読みます。同時に `uiautomator dump` を**並行して**実行し、すべて**1本の常駐 rish シェル**で行います（ステップごとの rish 起動や削除用の呼び出しなし）。前面アプリも追加の `dumpsys` ではなく UIツリーから取ります。最初に1回 `termux-setup-storage` が必要で、ないときは従来のPNG経路を使い、その旨を表示します。 |
-| **読み直しのコスト** | 各 `fill` の入力後にツリーを1回読みます（一般的なスマホで `uiautomator dump` は1〜2秒程度。別の欄に入った文字を見つけるための処理です）。速さ優先なら `--no-verify` で省けます。 |
+| **読み直しのコスト** | `uiautomator dump` は実機で1回2〜2.5秒かかるため、v0.1.5 では1画面分の欄を1回のダンプでまとめて確認し（キーボードが開いて画面がずれる下の方の欄では、その直後にも1回）、そのダンプを次のステップでも使います。フォーカスはダンプではなく `dumpsys input_method`（1回0.2秒程度）で確認します。`--no-verify` で読み直しを省けます。シミュレータ（ダンプ2.2秒、フォーカスまで0.5秒）では、テキスト欄4つとラジオボタンの画面で1操作あたり約2秒、フォーム全体（テキスト欄8つ、ラジオボタン、47件の都道府県リスト。パスワード欄2つは飛ばす）で1要素あたり約3.4秒、Grok 呼び出しは3回でした。シミュレーション上の数字で、実機の測定ではありません。Termux:API のクリップボード書き込みは1〜3秒かかることがあり、タップと並行して実行しますが、遅い場合は各欄の時間に上乗せされます。 |
 | **スクリーンショットを小さく** | PNG（約1080×2400、数MB）を、**長辺1024px・品質70のJPEG**に縮小します（`--image-size`、`--jpeg-quality`。`--image-size 0` でPNGのまま）。座標は実際の画面ピクセルに戻します。Pillow・`ffmpeg`・ImageMagick のどれかが必要で（最初に見つかったものを使用）、`pkg install python-pillow` が最速です。どれもなければPNGをそのまま送ります。 |
 | **速いモデル** | 既定は **`grok-4.3` + `reasoning.effort = "none"`**。画像入力に対応し、推論をオフにできる唯一の Grok 4.x モデルです（[xAIドキュメント](https://docs.x.ai/docs/guides/reasoning)）。`--model 名前` または `$XAI_DO_MODEL` で変更できます（`screen do` は `$XAI_MODEL` を使いません）。`--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` で強度も変更可。モデル別の既定: `grok-4.5/4.6/4.7` は `low`、`grok-4.20-0309-non-reasoning` などは送信しません。APIが設定を拒否した場合は、設定なしで1回だけ再試行します。 |
 | **待ち時間を短く** | バッチ後の待ちは `--delay 0.5`（以前は1.0）、バッチ内の操作間は `--action-delay 0.2`。下限を試すなら両方 `0`。 |

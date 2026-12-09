@@ -282,7 +282,7 @@ class Timings(unittest.TestCase):
                 clock=clock, keyboard_limit=1.0)
         lines = [l for l in r.logs if "timing:" in l]
         self.assertEqual(len(lines), 2)
-        self.assertRegex(lines[0], r"\[1/15\] timing: capture \d+\.\ds, prepare \d+\.\ds, api \d+\.\ds, exec \d+\.\ds \(1 action\)")
+        self.assertRegex(lines[0], r"\[1/30\] timing: capture \d+\.\ds, prepare \d+\.\ds, api \d+\.\ds, exec \d+\.\ds \(1 action\)")
         self.assertIn("(0 actions)", lines[1])
         for k in ("capture", "prepare", "api", "exec", "total", "actions"):
             self.assertIn(k, r.res.timings)

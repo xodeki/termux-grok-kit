@@ -164,7 +164,7 @@ class Loop(unittest.TestCase):
         prompt, kw = client.calls[0]
         self.assertIn("GOAL: テスト", prompt)
         self.assertIn("1080x2400", prompt)
-        self.assertIn("STEP: 1 of at most 15", prompt)
+        self.assertIn("STEP: 1 of at most 30", prompt)
         self.assertIn("name: Test User", prompt)
         self.assertEqual(len(kw["images"]), 1)
         self.assertTrue(kw["images"][0].startswith(b"\x89PNG"))
@@ -385,9 +385,9 @@ class Executor(unittest.TestCase):
 
     def test_ascii_text_is_quoted(self):
         ex, sh, clip = self.make()
-        ex.type_text("john smith; rm -rf / 100%")
-        self.assertEqual(sh.cmds, ["input text 'john%ssmith;%srm%s-rf%s/%s100%%'"])
-        self.assertEqual(clip, [])
+        ex.type_text("john smith; rm -rf / 100%")   # v0.1.5: ASCII is pasted too (no IME involved)
+        self.assertEqual(sh.cmds, ["input keyevent 279"])
+        self.assertEqual(clip, ["john smith; rm -rf / 100%"])
 
     def test_japanese_uses_clipboard_paste(self):
         ex, sh, clip = self.make()
@@ -408,7 +408,8 @@ class Cli(unittest.TestCase):
     def test_defaults(self):
         a = self.parse("目標")
         self.assertEqual(a.goal, "目標")
-        self.assertEqual(a.max_steps, 15)
+        self.assertEqual(a.max_steps, 30)
+        self.assertFalse(a.no_auto_scroll)
         self.assertFalse(a.dry_run)
         self.assertFalse(a.yes)
         self.assertEqual(a.delay, 0.5)
@@ -455,6 +456,20 @@ class Cli(unittest.TestCase):
             rc = cmd_screen_do(a)
         self.assertEqual(rc, 0)
         self.assertEqual(ex.calls, [("tap", 5, 6), ("closed",)])
+
+    def test_clipboard_is_saved_and_restored_around_the_run(self):
+        a = self.parse("g", "--yes", "--no-profile", "--delay", "0")
+        fake = FakeClient([act(action="done", success=True)])
+        ex = FakeExecutor()
+        ex.close = lambda: ex.calls.append(("closed",))
+        ex.save_clipboard = lambda: ex.calls.append(("save_clip",))
+        ex.restore_clipboard = lambda: ex.calls.append(("restore_clip",))
+        with patch("termux_grok.shizuku.available", return_value=True), \
+             patch("termux_grok.shizuku.screencap_png", return_value=make_png()), \
+             patch("termux_grok.grok.GrokClient", return_value=fake), \
+             patch("termux_grok.agent.RishExecutor", return_value=ex):
+            cmd_screen_do(a)
+        self.assertEqual(ex.calls, [("save_clip",), ("restore_clip",), ("closed",)])
 
 
 if __name__ == "__main__":
