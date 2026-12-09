@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.2
+
+Fixes after the v0.2.1 phone test: Chrome works once the local-network permission is allowed; Brave cannot reach localhost from a page, so it gets a clipboard mode.
+
+- **Brave on Android: `termux-grok form clip` (clipboard mode, no localhost).** Brave's own filter list blocks a public page's requests to `127.0.0.1` / `localhost`, and on the phone it still failed with Shields off for the site. Now: run `form clip` in Termux (it copies a signed code), tap `tgfill` in Brave (the loader sees that the fetch failed, reads the clipboard, verifies the code and runs it; the code copies the form data), switch to Termux (`form clip` maps it with Grok, puts the code plus the mapping back, signed, and vibrates), switch back and tap `tgfill` again (filled). A mapping is used only on the page it was made for.
+- **Clipboard text never runs unless verified:** it must start with `/*tgcode:<HMAC-SHA256>*/`, keyed with the bookmark's token over the whole code and the mapping in it, checked with `crypto.subtle.verify` (https pages only). Anything else, a changed byte or another token is refused.
+- **The failure panel says which step failed and why** (fetch HTTP status / token mismatch, fetch blocked, CSP directive, script tag, eval, clipboard, popup) and what to do next, including: *if Android says the site cannot ask for permission, close overlay / bubble apps (Dashlane, chat bubbles, screen filters, Termux:Float), tap again, Allow*. Buttons: **Paste code**, **Bridge tab** (a top-level `127.0.0.1` tab that relays for the page; not tested on a phone), **Close**. Sites that forbid eval are told to use `screen do`.
+- **`form serve` logs every request** on one line: method, path, the Origin's host only, status. No tokens, no values. A tap with no log line means the browser stopped it.
+- **No more BrokenPipeError traceback** when the page closes the connection before the `/v1/report` answer: `BrokenPipeError` / `ConnectionResetError` are logged as one quiet line.
+- **README:** Chrome is the recommended browser; the first-time local-network prompt and Android's overlay block are explained; Brave's limitation is documented with the only menu names we could source (Settings > Site settings > Localhost Access from Brave's 2023 blog; the lion icon / *Shields are UP for this site* from the Brave Help Center).
+- The loader is about 3,400 characters (worst case with `%27`: about 3,600), under Brave's 5,000-character bookmark limit.
+
 ## v0.2.1
 
 Two fixes after a phone test of v0.2.0.

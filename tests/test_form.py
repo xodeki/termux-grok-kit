@@ -85,7 +85,7 @@ class ConfigTest(unittest.TestCase):
             bm = f.read().strip()
         tok = form.load_config()["token"]
         self.assertIn(tok, bm)
-        self.assertLess(len(bm), 1000)
+        self.assertLess(len(bm), form.BOOKMARK_LIMIT)
         self.assertIn("8790", bm)
         self.assertNotIn("TG.run", bm)
         self.assertIn(f"{len(bm)} characters", err)             # the length is printed
@@ -112,7 +112,8 @@ class BookmarkletTest(unittest.TestCase):
         self.assertTrue(all(33 <= ord(c) < 127 for c in bm))
         code = unquote(bm[len("javascript:"):])
         self.assertIn("http://127.0.0.1:", code)           # // inside strings survives minify
-        self.assertIn('TG.run({"port": 8765, "token": "' + "A" * 24 + '"})', code)
+        self.assertIn('var c={"port": 8765, "token": "' + "A" * 24 + '"};', code)
+        self.assertIn("TG.run(c);", code)
         self.assertIn("\\u898f\\u7d04", code)               # 規約 as escapes
         self.assertNotIn("/*", code)
 
@@ -128,30 +129,50 @@ class BookmarkletTest(unittest.TestCase):
 class LoaderTest(unittest.TestCase):
     TOK = "L" * 32
 
+    def code(self):
+        return unquote(form.build_loader(self.TOK, 8765)[len("javascript:"):])
+
     def test_short_ascii_and_no_core(self):
         l = form.build_loader(self.TOK, 8765)
         self.assertTrue(l.startswith("javascript:"))
-        self.assertLess(len(l), 1000)
         self.assertLess(len(l), form.BOOKMARK_LIMIT)
+        # Brave cuts at 5,000 and rewrote ' as %27: even then it fits
+        self.assertLess(len(l) + 2 * l.count("'"), 5000)
         self.assertTrue(all(33 <= ord(c) < 127 for c in l))
-        self.assertLess(len(l), 5000 // 5)              # far below Brave's 5,000-character cut
-        code = unquote(l[len("javascript:"):])
+        code = self.code()
         self.assertIn("P=8765", code)
         self.assertIn(f"T='{self.TOK}'", code)
-        self.assertIn("/tgfill.js", code)
         self.assertNotIn("TG.run", code)
         self.assertNotIn("createTreeWalker", code)
+        self.assertNotIn("__PORT__", code)
+        self.assertNotIn("__TOKEN__", code)
+        self.assertNotIn("/*", code)
+        self.assertEqual(code.replace("http://", "").count("//"), 0)   # lines are joined: no // comments
+        self.assertNotIn("\n", code)
 
-    def test_order_fetch_function_then_script_then_alert(self):
-        code = unquote(form.build_loader(self.TOK, 8765)[len("javascript:"):])
-        self.assertLess(code.index("fetch("), code.index("new Function"))
-        self.assertLess(code.index("new Function"), code.rindex("S()"))
+    def test_order_and_methods(self):
+        code = self.code()
+        main = code[code.rindex("try{fetch("):]
+        self.assertIn("new Function('B',c)", code)                # eval only through R()
+        self.assertIn("'X-TG-Token':T", main)                       # fetch authenticates with a header
+        self.assertIn("targetAddressSpace:'loopback'", main)
+        self.assertIn("credentials:'omit'", main)
+        self.assertIn("S()", main)                                  # then the script tag
         self.assertIn("createElement('script')", code)
-        self.assertIn("alert(", code)
-        self.assertIn("screen do", code)
-        self.assertIn("'X-TG-Token':T", code)           # fetch authenticates with a header
-        self.assertIn("targetAddressSpace:'loopback'", code)
-        self.assertIn("credentials:'omit'", code)
+        self.assertIn("/tgfill.js?t='+T", code)
+        self.assertIn("securitypolicyviolation", code)
+        self.assertIn("/bridge#'+T", code)                          # token only in the fragment
+        self.assertIn("crypto.subtle", code)
+        self.assertIn("'verify'", code)                             # HMAC check before running pasted code
+        self.assertIn("form clip", code)
+
+    def test_messages_name_the_step_and_the_next_step(self):
+        code = self.code()
+        for s in ("fetch: HTTP ", "token mismatch", "fetch: '+e.name", "script tag: load error", "eval: ",
+                  "cannot reach 127.0.0.1): run termux-grok form clip", "allow local network access",
+                  "overlay / bubble apps", "Dashlane", "Termux:Float", "screen do", "bad signature, not run",
+                  "popup blocked"):
+            self.assertIn(s, code)
 
     def test_bad_token_or_port_cannot_inject(self):
         for t in ("", "short", "x'+alert(1)+'" * 3, "a" * 129):
@@ -164,8 +185,155 @@ class LoaderTest(unittest.TestCase):
     def test_page_js_is_what_full_inlines(self):
         js = form.page_js(self.TOK, 8765)
         self.assertTrue(all(ord(c) < 128 for c in js))
-        self.assertTrue(js.endswith('TG.run({"port": 8765, "token": "' + self.TOK + '"});})();void 0'))
+        self.assertTrue(js.endswith('var c={"port": 8765, "token": "' + self.TOK + '"};if(typeof B!==\'undefined\'&&B)'
+                                    '{c.bridge=B;c.origin=\'http://127.0.0.1:\'+c.port;}TG.run(c);})();void 0'))
         self.assertEqual(unquote(form.build_bookmarklet(self.TOK, 8765))[len("javascript:"):], js)
+
+    def test_page_js_without_token(self):
+        js = form.page_js(None, 8765)
+        self.assertIn('"token": ""', js)
+        self.assertNotIn(self.TOK, js)
+
+
+class SignedCodeTest(unittest.TestCase):
+    TOK = "S" * 32
+
+    def test_hmac_prefix_and_no_token(self):
+        import hashlib
+        import hmac as _h
+        t = form.signed_code(self.TOK)
+        head, code = t.split("\n", 1)
+        self.assertRegex(head, r"^/\*tgcode:[0-9a-f]{64}\*/$")
+        self.assertEqual(head[9:73], _h.new(self.TOK.encode(), code.encode(), hashlib.sha256).hexdigest())
+        self.assertNotIn(self.TOK, t)
+        self.assertIn('"port": 0', code)                      # starts in copy / paste mode
+        self.assertTrue(all(ord(c) < 128 for c in t))
+
+    def test_other_token_gives_other_mac(self):
+        self.assertNotEqual(form.signed_code(self.TOK)[:73], form.signed_code("Z" * 32)[:73])
+
+    def test_cli_copy_code(self):
+        d = tempfile.mkdtemp()
+        from termux_grok.cli import main
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_FORM_CONFIG": os.path.join(d, "f.json")}):
+            tok = form.load_config(create=True)["token"]
+            got = {}
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(form, "clipboard_set", side_effect=lambda t: got.setdefault("t", t) and True), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(main(["form", "copy-code"]), 0)
+        self.assertTrue(got["t"].startswith("/*tgcode:"))
+        self.assertEqual(got["t"], form.signed_code(tok))
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(f"{len(got['t'])} characters", err.getvalue())
+        self.assertNotIn(tok, err.getvalue() + got["t"])
+
+    def test_cli_copy_code_needs_a_token(self):
+        d = tempfile.mkdtemp()
+        from termux_grok.cli import main
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_FORM_CONFIG": os.path.join(d, "f.json")}), \
+                self.assertRaises(SystemExit):
+            main(["form", "copy-code"])
+
+
+class ClipModeTest(unittest.TestCase):
+    TOK = "C" * 32
+
+    def test_signed_code_covers_the_mapping(self):
+        import hashlib
+        import hmac as _h
+        m = {"schema_id": "sabc", "fills": [{"ref": "f1", "action": "set", "value": "山田 太郎"}], "needs": []}
+        t = form.signed_code(self.TOK, mapping=m)
+        head, code = t.split("\n", 1)
+        self.assertEqual(head[9:73], _h.new(self.TOK.encode(), code.encode(), hashlib.sha256).hexdigest())
+        self.assertIn('"schema_id": "sabc"', code)
+        self.assertIn("\\u5c71\\u7530", code)                 # ASCII inside
+        self.assertNotEqual(form.signed_code(self.TOK)[:73], t[:73])
+        self.assertNotIn(self.TOK, t)
+
+    def test_mapping_carries_the_schema_id(self):
+        v = form.validate(schema(), fills(("f1", "set", "山田 太郎")), PROFILE)
+        self.assertEqual(v.mapping()["schema_id"], "s1")
+
+    def test_looks_like_schema(self):
+        self.assertEqual(form.looks_like_schema(json.dumps(schema()))["id"], "s1")
+        for t in (None, "", "hello", "/*tgcode:00*/", '{"fills": []}', "{bad json \"fields\""):
+            self.assertIsNone(form.looks_like_schema(t))
+
+    def loop(self, clips, mapper=None, **kw):
+        state = {"clip": None, "puts": [], "logs": [], "notes": []}
+        it = iter(clips)
+
+        def get():
+            try:
+                nxt = next(it)
+            except StopIteration:
+                return state["clip"]
+            if nxt is not None:
+                state["clip"] = nxt
+            return state["clip"]
+
+        def put(t):
+            state["clip"] = t
+            state["puts"].append(t)
+            return True
+        mapper = mapper or (lambda sch: form.validate(sch, fills(("f1", "set", "山田 太郎")), PROFILE))
+        n = form.clip_loop(self.TOK, mapper, get=get, put=put, sleep=lambda s: None,
+                           log=state["logs"].append, notify=state["notes"].append,
+                           max_rounds=kw.get("rounds", len(clips) + 2))
+        return n, state
+
+    def test_maps_form_data_once_and_puts_back_signed_code_with_the_mapping(self):
+        sch = json.dumps(schema(), ensure_ascii=False)
+        n, st = self.loop([None, sch, None, None])
+        self.assertEqual(n, 1)
+        self.assertEqual(st["puts"][0], form.signed_code(self.TOK))            # code first
+        m = form.validate(form.sanitize_schema(schema()), fills(("f1", "set", "山田 太郎")), PROFILE).mapping()
+        self.assertEqual(st["puts"][1], form.signed_code(self.TOK, mapping=m))
+        self.assertEqual(len(st["puts"]), 2)                                     # not mapped twice
+        self.assertEqual(len(st["notes"]), 1)
+        self.assertIn("tap tgfill again", "\n".join(st["logs"]))
+        self.assertNotIn("山田", "\n".join(st["logs"]))                          # values are not printed
+
+    def test_ignores_other_clipboard_text(self):
+        n, st = self.loop([None, "my own note", "https://example.com/x", None])
+        self.assertEqual(n, 0)
+        self.assertEqual(st["puts"], [form.signed_code(self.TOK)])
+
+    def test_new_form_data_after_an_answer_is_mapped_again(self):
+        s1 = json.dumps(schema(), ensure_ascii=False)
+        s2 = dict(schema(), id="s2")
+        n, st = self.loop([None, s1, None, json.dumps(s2, ensure_ascii=False), None])
+        self.assertEqual(n, 2)
+
+    def test_grok_failure_keeps_going(self):
+        def bad(sch):
+            raise RuntimeError("HTTP 500")
+        n, st = self.loop([None, json.dumps(schema(), ensure_ascii=False), None], mapper=bad)
+        self.assertEqual(n, 0)
+        self.assertIn("Grok failed", "\n".join(st["logs"]))
+
+    def test_enter_copies_the_code_again(self):
+        puts = []
+        presses = iter([False, True, False])
+        n = form.clip_loop(self.TOK, lambda s: None, get=lambda: "x", put=lambda t: puts.append(t) or True,
+                           log=lambda s: None, keypress=lambda t: next(presses, False), max_rounds=3)
+        self.assertEqual(n, 0)
+        self.assertEqual(puts, [form.signed_code(self.TOK)] * 2)
+
+    def test_cli_clip_needs_token_and_key(self):
+        from termux_grok import cli
+        d = tempfile.mkdtemp()
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_FORM_CONFIG": os.path.join(d, "f.json"),
+                                          "TERMUX_GROK_NO_DOTENV": "1"}):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["form", "clip", "--yes"])
+            self.assertIn("form bookmarklet", str(cm.exception))
+            form.load_config(create=True)
+            os.environ.pop("XAI_API_KEY", None)
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["form", "clip", "--yes"])
+            self.assertIn("XAI_API_KEY", str(cm.exception))
 
 
 class SanitizeTest(unittest.TestCase):
@@ -451,6 +619,103 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(r.status, 404)
         r, _ = self.get(path="/", headers={"X-TG-Token": self.TOKEN})
         self.assertEqual(r.status, 404)
+
+    def test_bridge_page(self):
+        r, body = self.get(path="/bridge")
+        self.assertEqual(r.status, 200)
+        self.assertIn("text/html", r.getheader("Content-Type"))
+        self.assertEqual(r.getheader("Referrer-Policy"), "no-referrer")
+        self.assertIn(b"window.opener", body)
+        self.assertNotIn(self.TOKEN.encode(), body)
+        r, _ = self.get(path="/bridge", host="evil.example.com")
+        self.assertEqual(r.status, 403)
+
+    def test_bridge_variant_has_no_token(self):
+        r, body = self.get(path="/tgfill.js?v=bridge", headers={"X-TG-Token": self.TOKEN})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(body.decode(), form.page_js(None, self.srv.port))
+        self.assertNotIn(self.TOKEN.encode(), body)
+        r, body = self.get(path="/tgfill.js?v=bridge")
+        self.assertEqual(r.status, 401)
+
+    def test_every_request_is_logged_without_tokens_or_values(self):
+        self.logs.clear()
+        self.get(path=f"/tgfill.js?t={self.TOKEN}")
+        self.get(path="/tgfill.js?t=wrong")
+        self.req("OPTIONS")
+        self.req("POST", body=self.body())
+        self.get(host="evil.example.com")
+        lines = [l for l in self.logs if " -> " in l]
+        self.assertEqual(lines[:3], ["GET /tgfill.js from shop.example.com -> 200",
+                                     "GET /tgfill.js from shop.example.com -> 401",
+                                     "OPTIONS /v1/map from shop.example.com -> 204"])
+        self.assertIn("POST /v1/map from shop.example.com -> 200", lines)
+        self.assertEqual(lines[-1], "GET /tgfill.js from shop.example.com -> 403")
+        blob = "\n".join(self.logs)
+        self.assertNotIn(self.TOKEN, blob)
+        self.assertNotIn("wrong", blob)
+        self.assertNotIn("山田", blob)
+
+    def test_log_without_origin(self):
+        self.logs.clear()
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=5)
+        c.request("GET", "/tgfill.js", headers={"Host": f"127.0.0.1:{self.srv.port}"})
+        c.getresponse().read()
+        c.close()
+        self.assertIn("GET /tgfill.js from - -> 401", self.logs)
+
+    def test_write_to_a_closed_connection_is_quiet(self):
+        class Gone:
+            def write(self, b):
+                raise BrokenPipeError(32, "Broken pipe")
+        h = form._Handler.__new__(form._Handler)
+        h.wfile, h.server, h.command, h.path = Gone(), self.srv, "POST", "/v1/report?x=1"
+        h.close_connection = False
+        self.logs.clear()
+        h._write(b"{}")                                              # no exception
+        self.assertTrue(h.close_connection)
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("POST /v1/report: the page closed the connection", self.logs[0])
+        for exc in (ConnectionResetError, BrokenPipeError):
+            class G2:
+                def write(self, b, exc=exc):
+                    raise exc()
+            h.wfile = G2()
+            h._write(b"{}")
+
+    def test_handle_error_prints_no_traceback(self):
+        err = io.StringIO()
+        self.logs.clear()
+        with redirect_stderr(err):
+            for e in (BrokenPipeError(), ConnectionResetError(), ValueError("boom")):
+                try:
+                    raise e
+                except Exception:
+                    self.srv.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn("BrokenPipeError; ignored", self.logs[0])
+        self.assertIn("ConnectionResetError; ignored", self.logs[1])
+        self.assertIn("request failed: ValueError: boom", self.logs[2])
+
+    def test_report_from_a_page_that_hangs_up_at_once(self):
+        import socket
+        import struct
+        body = b'{"filled": 9, "skipped": 0, "needs": []}'
+        req = (f"POST /v1/report HTTP/1.1\r\nHost: 127.0.0.1:{self.srv.port}\r\nContent-Type: application/json\r\n"
+               f"X-TG-Token: {self.TOKEN}\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for _ in range(5):
+                sk = socket.create_connection(("127.0.0.1", self.srv.port))
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))   # RST on close
+                sk.sendall(req)
+                sk.close()
+            import time as _t
+            _t.sleep(0.3)
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(len(self.reports), 5)
+        r, _ = self.req("POST", path="/v1/report", body=b"{}")          # still serving
+        self.assertEqual(r.status, 200)
 
     def test_preflight_allows_get(self):
         r, _ = self.req("OPTIONS", path="/tgfill.js", headers={"Access-Control-Request-Method": "GET",

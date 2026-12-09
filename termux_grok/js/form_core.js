@@ -234,7 +234,7 @@ var TG = (function () {
     return r;
   }
 
-  function collect() {
+  function collect(quiet) {
     var counter = { n: 1 };
     var all = docs();
     all.forEach(function (d) {
@@ -283,7 +283,10 @@ var TG = (function () {
         fields.push(f);
       }
     });
-    return { v: 1, id: 's' + Math.random().toString(36).slice(2, 10), title: clean(document.title, 80), fields: fields };
+    var id = 's' + Math.random().toString(36).slice(2, 10);
+    // a mapping that comes back later (clipboard mode) is used only on the page it was made for
+    if (!quiet) { document.documentElement.setAttribute('data-tg-schema', id); }
+    return { v: 1, id: id, title: clean(document.title, 80), fields: fields };
   }
 
   function find(ref) {
@@ -445,7 +448,7 @@ var TG = (function () {
     });
   }
 
-  function collectQuiet() { try { return collect().fields; } catch (e) { return []; } }
+  function collectQuiet() { try { return collect(true).fields; } catch (e) { return []; } }
 
   // ---- overlay (shadow DOM, so the page's CSS does not change it) -------------------------
   var HOST_ID = 'termux-grok-overlay';
@@ -512,7 +515,28 @@ var TG = (function () {
   }
 
   // ---- talking to Termux --------------------------------------------------------------------
+  // through the bridge tab (http://127.0.0.1:PORT/bridge) when the page cannot reach 127.0.0.1 itself
+  var seq = 0;
+  function viaBridge(cfg, path, body, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var id = 'r' + (++seq) + Math.random().toString(36).slice(2, 8);
+      var t = setTimeout(function () { window.removeEventListener('message', h); reject(new Error('bridge timeout')); },
+                         timeoutMs || 90000);
+      function h(e) {
+        if (e.source !== cfg.bridge || e.origin !== cfg.origin || !e.data || e.data.tg !== 'res' || e.data.id !== id) { return; }
+        clearTimeout(t);
+        window.removeEventListener('message', h);
+        var j = e.data.json || {};
+        j._status = e.data.status;
+        if (!e.data.status) { reject(new Error(j.error || 'bridge error')); } else { resolve(j); }
+      }
+      window.addEventListener('message', h);
+      cfg.bridge.postMessage({ tg: 'req', id: id, path: path, body: body }, cfg.origin);
+    });
+  }
+
   function post(cfg, path, body, timeoutMs) {
+    if (cfg.bridge) { return viaBridge(cfg, path, body, timeoutMs); }
     var ctl = window.AbortController ? new AbortController() : null;
     var t = ctl ? setTimeout(function () { ctl.abort(); }, timeoutMs || 90000) : null;
     var o = {
@@ -574,12 +598,31 @@ var TG = (function () {
       [['Copy form data', copy], ['Paste & fill', go]]);
   }
 
+  // Clipboard mode (no localhost, e.g. Brave on Android): copy the form data for `termux-grok form clip`.
+  function clipMode(cfg, schema) {
+    var json = JSON.stringify(schema);
+    var p = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(json) : Promise.reject(0);
+    return p.then(function () {
+      show('termux-grok: form data copied (' + schema.fields.length + ' fields)', [
+        '1. Switch to Termux: `termux-grok form clip` answers in a few seconds (the phone vibrates).',
+        '2. Come back here and tap tgfill again: the form is filled.',
+        '(Without form clip: run `termux-grok form map`, then Paste & fill below.)'],
+        [['Paste & fill', function () { fallback(cfg, schema, ''); }]]);
+    }, function () {
+      fallback(cfg, schema, 'Could not copy by itself: tap Copy form data.');
+    });
+  }
+
   function run(cfg) {
     cfg = cfg || {};
+    var m = cfg.mapping;
+    if (m && m.fills && m.schema_id && m.schema_id === document.documentElement.getAttribute('data-tg-schema')) {
+      return fill(m, cfg).then(summary);       // second tap in clipboard mode: the answer for this page
+    }
     var schema = collect();
     if (!schema.fields.length) { show('termux-grok', ['No form fields found on this page (or they are in a cross-origin frame).']); return Promise.resolve(null); }
     show('termux-grok', ['Read ' + schema.fields.length + ' field(s). Asking termux-grok on this phone…']);
-    if (!window.fetch || !cfg.port) { fallback(cfg, schema, 'This page cannot reach termux-grok directly.'); return Promise.resolve(null); }
+    if (!cfg.bridge && (!window.fetch || !cfg.port)) { return clipMode(cfg, schema).then(function () { return null; }); }
     return post(cfg, '/v1/map', { schema: schema }).then(function (r) {
       if (r._status !== 200 || !r.mapping) {
         var why = r._status === 401 ? 'The bookmarklet token does not match: run `termux-grok form bookmarklet` again and update the bookmark.' :
@@ -601,7 +644,7 @@ var TG = (function () {
     });
   }
 
-  return { collect: collect, fill: fill, run: run, find: find, labelOf: labelOf, parseMapping: parseMapping,
+  return { collect: collect, fill: fill, run: run, clipMode: clipMode, find: find, labelOf: labelOf, parseMapping: parseMapping,
            summary: summary, close: close, norm: norm, nativeSet: nativeSet };
 })();
 if (typeof module !== 'undefined' && module.exports) { module.exports = TG; }

@@ -29,18 +29,36 @@ A **bookmarklet** reads the form on the page you are looking at, `termux-grok` o
 
 ```sh
 pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
-termux-grok form bookmarklet      # makes a short loader (~700 characters) with your token and copies it
+termux-grok form bookmarklet      # makes a short loader (~3,400 characters) with your token and copies it
 ```
 
-In Brave: open any page → ⋮ → ☆ (add bookmark) → ⋮ → Bookmarks → long-press the new bookmark → **Edit** → Name `tgfill`, URL: delete everything and **paste** → save. (v0.2.0 made a 29,000-character bookmarklet and Brave cut it at 5,000 characters; since v0.2.1 it is a short loader that fetches the code from `form serve` each time, so `form serve` must be running. `form bookmarklet --full` makes the old inline one for Chrome or desktop. Updating with `git pull` needs no new bookmark; a new token or port does.)
+Add it as a bookmark: open any page → ⋮ → ☆ (add bookmark) → ⋮ → Bookmarks → long-press the new bookmark → **Edit** → Name `tgfill`, URL: delete everything and **paste** → save. (Brave keeps at most 5,000 characters of a bookmark URL; the loader stays under that even when every `'` is stored as `%27`. `form bookmarklet --full` makes the old 29,000-character inline one for desktop. `git pull` needs no new bookmark unless the release notes say so; a new token or port does.)
+
+**Chrome on Android (recommended)**
 
 ```sh
 termux-grok form serve            # choose the profile, confirm, keep it running
 ```
 
-On the form: tap the **address bar**, type **`tgfill`**, tap the suggestion with the ☆. The first time, allow **local network / localhost access** if the browser asks. Check the page, then press the shop's button yourself.
+On the form: tap the **address bar**, type **`tgfill`**, tap the suggestion with the ☆. **The first time**, Chrome asks to let the site access devices on your **local network** – allow it. **If Android says the site cannot ask for permission** (「このサイトは権限を要求できません。他のアプリのバブルやオーバーレイをすべて閉じてから…」), an app is drawing over the screen: close overlay / bubble apps (password-manager bubbles such as Dashlane, chat bubbles, screen filters / blue-light apps, Termux:Float), tap `tgfill` again and **Allow**. Check the page, then press the shop's button yourself. In a phone test with Chrome, 9 fields were filled in about one second after the permission was allowed.
 
-*If the page cannot reach Termux* (some sites forbid it, or the page is plain `http://`), the panel switches to **copy / paste mode**: tap **Copy form data**, run `termux-grok form map` in Termux (reads the clipboard, puts the result back), return to the browser, tap **Paste & fill** (if the browser does not allow reading the clipboard, long-press the box, paste, tap again).
+`form serve` prints one line per request – method, path, the requesting site (host only) and the status, e.g. `GET /tgfill.js from shop.example.com -> 200` – and never a token or a value. If you tap `tgfill` and **no line appears**, the browser stopped the request before it reached Termux (permission, filter list, CSP).
+
+**Brave on Android: use clipboard mode.** In Brave a public page cannot reach `127.0.0.1` – tested on a phone with Shields off for the site, it still failed (details below). `form clip` needs no localhost at all:
+
+```sh
+termux-grok form clip             # choose the profile, confirm; copies the signed code; keep it running
+```
+
+1. In Brave, on the form: tap `tgfill`. The loader cannot reach Termux, so it reads the clipboard, **checks the signature** of the code `form clip` put there and runs it. The code copies the form data (labels, options, current values; never passwords) and says *form data copied*.
+2. Switch to Termux. `form clip` sees the form data, asks Grok, checks the answer, puts the code **plus the mapping, signed** on the clipboard and vibrates.
+3. Switch back to Brave and tap `tgfill` again: the form is filled.
+
+The first time, Brave may ask to let the site **see text and images copied to the clipboard** – allow it (the same overlay rule applies). If it does not allow reading, the panel shows **Paste code**: tap it and paste into the box. In `form clip`, Enter copies the code again (for example after you copied something else); Ctrl+C stops it. A mapping is used only on the page it was made for (the page gets a random form id when the data is copied); on another page or after a reload, the first tap starts over.
+
+**Never runs unverified clipboard text.** Whatever is on the clipboard runs only if it starts with `/*tgcode:<HMAC-SHA256>*/` and the HMAC – keyed with the token in your bookmark, computed over the whole code *and* the mapping in it – verifies with WebCrypto (`crypto.subtle.verify`). Any other text, a changed byte or a code signed with another token is refused (*bad signature, not run*). This needs an `https://` page (WebCrypto); on plain `http://` it is refused.
+
+*Other fallbacks.* If the loader can load the code but the later `/v1/map` request is blocked, the panel switches to **copy / paste mode** (**Copy form data** → `termux-grok form map` → **Paste & fill**). **Bridge tab** (in the failure panel) opens `http://127.0.0.1:PORT/bridge` as its own tab, which talks to `form serve` from its own origin and passes messages to the form tab – untested on a phone; in Brave it may be blocked the same way. A site whose CSP forbids `eval` cannot run the code at all: the panel says so; use `screen do` there.
 
 **Safety**
 
@@ -49,13 +67,16 @@ On the form: tap the **address bar**, type **`tgfill`**, tap the suggestion with
 * **No password filling** in `form` mode, not even opt-in: the value would have to pass through page-visible JavaScript, and the browser's own password manager does this better. `screen do --allow-passwords` is unchanged.
 * Nothing is submitted, nothing is bought; consent / terms boxes are always left for you.
 
-**What works where (researched, not yet tested on a phone)**
+**What works where (researched; phone results marked)**
 
-* **Chrome on Android:** since Chrome 142 a public `https://` page asks *"… wants to access devices on your local network"* the first time it calls localhost (Chrome 145+ calls it the *loopback* permission). Allow it once per site. Plain `http://` pages cannot reach localhost at all → copy / paste mode. The server also answers the older Private Network Access preflight (`Access-Control-Allow-Private-Network: true`).
-* **Brave on Android:** the same permission prompt (Brave 1.88+, *Localhost access*); it can also be set in Settings → Site settings → *Localhost access*. Brave Shields filter lists may block requests to localhost on some sites → allow it, or use copy / paste mode.
+* **When the loader fails** it shows a panel listing each step that failed and why: `fetch: HTTP 401 (token mismatch: make the bookmarklet again)`, `fetch: TypeError: Failed to fetch (blocked before termux-grok, or serve not running)`, `CSP blocked connect-src`, `script tag: load error`, `eval: EvalError`, `clipboard: no signed code (in Termux: termux-grok form clip)`, `clipboard: bad signature, not run`, `bridge: popup blocked` – with the next step: the overlay tip, the Chrome permission, the Brave clipboard flow, or `screen do`.
+* **Chrome on Android – works (phone-tested).** Local Network Access (Chrome 142+; the permission covers `fetch`, subresources and subframes) asks once per site: *"… wants to access devices on your local network"*. Android blocks that dialog while an app draws over the screen, which looked like "nothing happens" in the v0.2.1 test. `127.0.0.1` counts as potentially trustworthy, so `http://127.0.0.1` from an `https://` page is not mixed content; the prompt appears only on `https://` pages. `form serve` also answers the Private Network Access preflight (`Access-Control-Allow-Private-Network: true`).
+* **Brave on Android – localhost from a page does not work (phone-tested, also with Shields off); use `form clip`.** What we found, without a phone to check each point: Brave's own filter list (`brave-specific.txt`) has `||127.0.0.1^$third-party` and `||localhost^$third-party` rules that silently block a public site's requests to localhost; Brave's blog (2023) said Android users can allow sites under **Settings > Site settings > Localhost Access**, and only sites on a Brave list prompt; Brave 1.88 moves localhost permission to Chromium's Local Network Access. The Shields toggle is the lion icon in the address bar → *Shields are UP for this site* (Brave Help Center wording; on the phone the user turned it off and requests still failed). A top-level Brave tab to `http://127.0.0.1:PORT/…` does load. We do not give click paths beyond these names because we could not verify them on the current Android release.
+* **Overlay apps:** Android refuses permission dialogs (local network, clipboard) while another app draws on top. Close the bubble / overlay, tap again, Allow.
 * **Starting a bookmarklet on Android:** only from the address bar suggestion (type its name). Opening it from the bookmarks list loads it without the page; pasting `javascript:` into the address bar drops the `javascript:` part.
-* **The loader** (`javascript:` + about 700 characters) tries, in order: `fetch` of `http://127.0.0.1:PORT/tgfill.js` with the token in a header and `new Function`; then, if the page's CSP forbids `unsafe-eval` or `connect-src`, a `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">`; and if that is blocked too (`script-src`), an `alert()` saying so (use `screen do` on such a site). Chrome and Brave treat `127.0.0.1` as potentially trustworthy, so the `http://` URL on an `https://` page is not mixed content; the first request still triggers the local-network / localhost permission, and `form serve` answers the preflight for `GET` with `X-TG-Token` and `Access-Control-Allow-Private-Network: true`. `/tgfill.js` is served only with a valid token. The copy / paste mode needs the full code, so it is reachable when the loader runs but the later `/v1/map` request is blocked, not when the code cannot be loaded at all.
-* A page whose **Content-Security-Policy** (`connect-src`) does not allow `http://127.0.0.1` blocks the request → copy / paste mode. A CSP that blocks bookmarklets entirely is rare but possible; then use `screen do`.
+* **The loader** tries, in order: (1) `fetch` of `http://127.0.0.1:PORT/tgfill.js` with the token in a header, run with `new Function`; (1b) if the fetch fails: signed code from the clipboard; (2) `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">`; (3) the failure panel with **Paste code**, **Bridge tab**, **Close**. `/tgfill.js` is served only with a valid token.
+* A page whose **Content-Security-Policy** (`connect-src`) does not allow `http://127.0.0.1` blocks the request → clipboard mode works there too (it needs no request). A CSP without `unsafe-eval` blocks every mode → `screen do`.
+* **Clipboard privacy:** clipboard mode puts the form data (labels and current values, no passwords) and then the mapping (your profile values for that form) on the clipboard; other apps that can read the clipboard can see them until you copy something else.
 
 **Known limits:** fields in cross-origin iframes or closed shadow DOM are not seen; custom widgets that are not real inputs (a styled dropdown made of `<div>`s) are not filled; the token is visible to the page's own scripts while the bookmarklet runs, so a hostile page could reuse it while `form serve` runs (it would only get your profile values that fit its form – what filling its form gives it anyway); rotate the token if in doubt; a value Grok reformats beyond what the check accepts (for example romaji of a name the profile has only in kana) is rejected and listed under *Needs you*; the fixture form and the jsdom tests are synthetic.
 
@@ -420,18 +441,36 @@ Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開�
 
 ```sh
 pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
-termux-grok form bookmarklet      # トークン入りの短いローダー（約700文字）を作ってクリップボードにコピー
+termux-grok form bookmarklet      # トークン入りの短いローダー（約3,400文字）を作ってクリップボードにコピー
 ```
 
-Brave で: 適当なページを開く → ⋮ → ☆（ブックマークを追加）→ ⋮ → ブックマーク → 追加したブックマークを長押し → **編集** → 名前 `tgfill`、URL は全部消して**貼り付け** → 保存。（v0.2.0 は 29,000 文字のブックマークレットで、Brave が 5,000 文字で切ってしまいました。v0.2.1 からは短いローダーが毎回 `form serve` から本体のコードを取得するので、`form serve` を起動しておく必要があります。`form bookmarklet --full` で従来の全部入りも作れます（Chrome / PC 向け）。`git pull` で更新してもブックマークの作り直しは不要で、トークンやポートを変えたときだけ必要です。）
+ブックマークに登録: 適当なページを開く → ⋮ → ☆（ブックマークを追加）→ ⋮ → ブックマーク → 追加したブックマークを長押し → **編集** → 名前 `tgfill`、URL は全部消して**貼り付け** → 保存。（Brave はブックマークの URL を 5,000 文字までしか保存しません。ローダーは `'` がすべて `%27` で保存されてもその範囲に収まります。`form bookmarklet --full` で従来の 29,000 文字の全部入りも作れます（PC 向け）。`git pull` だけならリリースノートに書かれていない限りブックマークの作り直しは不要で、トークンやポートを変えたときは必要です。）
+
+**Android の Chrome（推奨）**
 
 ```sh
 termux-grok form serve            # プロフィールを選び、確認して、そのまま起動しておく
 ```
 
-フォームのページで: **アドレスバー**をタップ → **`tgfill`** と入力 → ☆の付いた候補をタップ。初回に「**ローカルネットワーク / localhost へのアクセス**」を求められたら許可します。内容を確認し、送信ボタンは自分で押してください。
+フォームのページで: **アドレスバー**をタップ → **`tgfill`** と入力 → ☆の付いた候補をタップ。**初回は** Chrome が「**ローカル ネットワーク**上のデバイスへのアクセス」を求めるので許可します。**「このサイトは権限を要求できません。他のアプリのバブルやオーバーレイをすべて閉じてから、もう一度お試しください。」と出たら**、画面の上に表示しているアプリがあります。オーバーレイ / バブルのアプリ（Dashlane などのパスワード管理のバブル、チャットのバブル、画面フィルター / ブルーライト系アプリ、Termux:Float）を閉じ、もう一度 `tgfill` をタップして**許可**してください。内容を確認し、送信ボタンは自分で押してください。Chrome のスマホ実機テストでは、許可後に 9 欄が約 1 秒で入力されました。
 
-*ページから Termux に届かないとき*（サイトが禁止している、または `http://` のページ）は、パネルが **コピー / 貼り付けモード**になります。**Copy form data** をタップ → Termux で `termux-grok form map`（クリップボードを読み、結果をクリップボードに戻す）→ ブラウザに戻って **Paste & fill**（ブラウザがクリップボードの読み取りを許さない場合は、下の枠を長押しして貼り付けてからもう一度タップ）。
+`form serve` はリクエストごとに 1 行（メソッド・パス・要求元サイトのホスト名だけ・ステータス。例 `GET /tgfill.js from shop.example.com -> 200`）を表示します。トークンや値は表示しません。`tgfill` をタップしても**1 行も出ない**ときは、Termux に届く前にブラウザが止めています（許可・フィルター・CSP）。
+
+**Android の Brave: クリップボードモードを使ってください。** Brave では公開ページから `127.0.0.1` に届きません（スマホ実機で、そのサイトの Shields をオフにしても失敗。詳細は下）。`form clip` は localhost を一切使いません。
+
+```sh
+termux-grok form clip             # プロフィールを選び、確認。署名付きコードをコピーし、そのまま起動しておく
+```
+
+1. Brave のフォームで `tgfill` をタップ。ローダーは Termux に届かないので、クリップボードを読み、`form clip` が置いたコードの**署名を確認して**実行します。コードはフォームのデータ（ラベル・選択肢・現在の値。パスワードは含まない）をコピーし、*form data copied* と表示します。
+2. Termux に切り替える。`form clip` がフォームのデータを見つけ、Grok に聞き、答えを検査して、コード**と対応付けを署名付きで**クリップボードに置き、振動します。
+3. Brave に戻ってもう一度 `tgfill` をタップ: フォームが入力されます。
+
+初回は Brave が「**クリップボードにコピーしたテキストや画像の表示**」の許可を求めることがあります。許可してください（オーバーレイの注意も同じです）。読み取りが許可されないときはパネルに **Paste code** が出るので、タップして枠に貼り付けます。`form clip` では Enter でコードをもう一度コピー（ほかのものをコピーしたあとなど）、Ctrl+C で終了。対応付けは作ったページでだけ使われます（データをコピーするときページにランダムなフォーム ID を付けます）。別のページや再読み込みのあとは、1 回目のタップからやり直しになります。
+
+**確認していないクリップボードの文字列は絶対に実行しません。** クリップボードの内容は、`/*tgcode:<HMAC-SHA256>*/` で始まり、その HMAC（ブックマークのトークンを鍵にして、コード全体*と*中の対応付けに対して計算）が WebCrypto（`crypto.subtle.verify`）で一致したときだけ実行します。それ以外の文字列、1 バイトでも変わったもの、別のトークンで署名したものは拒否します（*bad signature, not run*）。WebCrypto が必要なので `https://` のページだけで動きます（`http://` では拒否）。
+
+*その他の予備手段。* ローダーがコードを読み込めたのに後の `/v1/map` が止められたときは、パネルが **コピー / 貼り付けモード**になります（**Copy form data** → `termux-grok form map` → **Paste & fill**）。失敗パネルの **Bridge tab** は `http://127.0.0.1:PORT/bridge` を別タブで開き、そのタブが自分のオリジンから `form serve` と通信してフォームのタブに中継します（スマホでは未テスト。Brave では同じく止められるかもしれません）。CSP で `eval` を禁止しているサイトではコードを実行できないので、パネルがそう表示します。そこでは `screen do` を使ってください。
 
 **安全性**
 
@@ -440,13 +479,16 @@ termux-grok form serve            # プロフィールを選び、確認して�
 * `form` モードでは**パスワードは入力しません**（オプトインもなし）。値がページから見える JavaScript を通ることになるためで、ブラウザのパスワードマネージャーの方が安全です。`screen do --allow-passwords` は従来通りです。
 * 送信も購入もしません。同意・規約のチェックは必ずあなたに残します。
 
-**どこで動くか（調査結果。スマホ実機では未テスト）**
+**どこで動くか（調査結果。実機で確認したものは明記）**
 
-* **Android の Chrome**: Chrome 142 から、公開 `https://` ページが初めて localhost を呼ぶと「ローカルネットワーク上のデバイスへのアクセス」の確認が出ます（Chrome 145 以降は *loopback* の許可）。サイトごとに一度許可してください。`http://` のページからは localhost に届かないので、コピー / 貼り付けモードになります。古い Private Network Access の事前確認（`Access-Control-Allow-Private-Network: true`）にも応答します。
-* **Android の Brave**: 同じ許可の確認が出ます（Brave 1.88 以降、*Localhost access*）。設定 → サイトの設定 → *Localhost access* でも設定できます。Brave Shields のフィルターがサイトによって localhost へのリクエストを止めることがあります → 許可するか、コピー / 貼り付けモードを使ってください。
+* **ローダーが失敗すると**、失敗した手順と理由を並べたパネルを出します: `fetch: HTTP 401 (token mismatch: make the bookmarklet again)`、`fetch: TypeError: Failed to fetch (blocked before termux-grok, or serve not running)`、`CSP blocked connect-src`、`script tag: load error`、`eval: EvalError`、`clipboard: no signed code (in Termux: termux-grok form clip)`、`clipboard: bad signature, not run`、`bridge: popup blocked`。あわせて次にすること（オーバーレイの注意、Chrome の許可、Brave のクリップボード手順、`screen do`）を表示します。
+* **Android の Chrome – 動きます（実機で確認）。** Local Network Access（Chrome 142 以降。`fetch`・サブリソース・サブフレームが対象）がサイトごとに一度「ローカル ネットワーク上のデバイスへのアクセス」を確認します。ほかのアプリが画面の上に表示していると Android がこのダイアログを止めるため、v0.2.1 のテストでは「何も起きない」ように見えました。`127.0.0.1` は安全な送信先として扱われるので、`https://` ページから `http://127.0.0.1` を読んでも混在コンテンツになりません。確認は `https://` ページでだけ出ます。Private Network Access の事前確認（`Access-Control-Allow-Private-Network: true`）にも応答します。
+* **Android の Brave – ページから localhost には届きません（実機で確認、Shields オフでも同じ）。`form clip` を使ってください。** 調べたこと（スマホで1つずつは確認できていません）: Brave 独自のフィルターリスト（`brave-specific.txt`）に `||127.0.0.1^$third-party`、`||localhost^$third-party` のルールがあり、公開サイトから localhost へのリクエストを黙って止めます。Brave のブログ（2023年）には、Android では **Settings > Site settings > Localhost Access** でサイトを許可できること、確認が出るのは Brave のリストにあるサイトだけであることが書かれています。Brave 1.88 で localhost の許可は Chromium の Local Network Access に移ります。Shields の切り替えはアドレスバーのライオンのアイコン → *Shields are UP for this site*（Brave ヘルプセンターの表記。実機でオフにしてもリクエストは失敗しました）。Brave のタブで直接 `http://127.0.0.1:PORT/…` を開くと読み込めます。現在の Android 版で確認できないため、これ以上の操作手順は書きません。
+* **オーバーレイのアプリ:** ほかのアプリが上に表示している間、Android は許可のダイアログ（ローカル ネットワーク、クリップボード）を拒否します。バブル / オーバーレイを閉じ、もう一度タップして許可してください。
 * **Android でのブックマークレットの起動**: アドレスバーで名前を入力して出る候補からのみ。ブックマーク一覧から開くとページと切り離されて動かず、`javascript:` をアドレスバーに貼ると `javascript:` の部分が消えます。
-* **ローダー**（`javascript:` + 約700文字）は次の順に試します。①トークンをヘッダーに付けて `http://127.0.0.1:PORT/tgfill.js` を `fetch` し `new Function` で実行 → ②ページの CSP が `unsafe-eval` や `connect-src` を禁止していれば `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">` → ③それも `script-src` で止められたら、そのことを `alert()` で表示（そのサイトでは `screen do` を使ってください）。Chrome / Brave は `127.0.0.1` を安全な送信先として扱うので、`https://` ページから `http://127.0.0.1` を読んでも混在コンテンツになりません。初回は localhost の許可が出ます。`/tgfill.js` は正しいトークンがあるときだけ配信します。コピー / 貼り付けモードは本体のコードが必要なので、ローダーは動いたが後の `/v1/map` が止められた場合に使えます（コード自体を読み込めない場合は使えません）。
-* **Content-Security-Policy**（`connect-src`）で `http://127.0.0.1` を許可していないページではリクエストが止まります → コピー / 貼り付けモード。ブックマークレット自体を止める CSP もまれにあり、その場合は `screen do` を使ってください。
+* **ローダー**は次の順に試します。①トークンをヘッダーに付けて `http://127.0.0.1:PORT/tgfill.js` を `fetch` し `new Function` で実行 → ①b fetch が失敗したらクリップボードの署名付きコード → ②`<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">` → ③失敗パネル（**Paste code**、**Bridge tab**、**Close**）。`/tgfill.js` は正しいトークンがあるときだけ配信します。
+* **Content-Security-Policy**（`connect-src`）で `http://127.0.0.1` を許可していないページではリクエストが止まります → そこでもクリップボードモードは使えます（通信しないため）。`unsafe-eval` のない CSP ではどのモードも動かないので `screen do` を使ってください。
+* **クリップボードのプライバシー:** クリップボードモードでは、フォームのデータ（ラベルと現在の値、パスワードなし）と、その後に対応付け（そのフォーム用のプロフィールの値）がクリップボードに入ります。ほかのものをコピーするまで、クリップボードを読めるアプリからは見えます。
 
 **既知の制限**: 別オリジンの iframe や closed shadow DOM の中の欄は見えません。本物の入力欄でない独自部品（`<div>` で作ったプルダウンなど）には入力できません。ブックマークレットの実行中はトークンがページのスクリプトから見えるため、悪意あるページが `form serve` の起動中にそれを再利用できる可能性があります（得られるのはそのページのフォームに合うプロフィール値で、フォームを入力すれば渡る情報と同じです）。気になる場合は `--rotate` してください。Grok が検査で認められない形に変えた値（プロフィールにかなしかない名前のローマ字など）は拒否され「要対応」に出ます。テスト用フォームと jsdom のテストは合成データです。
 

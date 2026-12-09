@@ -34,10 +34,11 @@ jobs:
           python -m termux_grok form --help
           python -m termux_grok form serve --help
           python -m termux_grok form bookmarklet --help
+          python -m termux_grok form copy-code --help
       - name: Wheel contains the bookmarklet JS
         run: |
           python -m pip wheel --no-deps -w wheel-check .
-          python -c "import zipfile,glob; n=zipfile.ZipFile(glob.glob('wheel-check/*.whl')[0]).namelist(); assert 'termux_grok/js/form_core.js' in n, n"
+          python -c "import zipfile,glob; n=zipfile.ZipFile(glob.glob('wheel-check/*.whl')[0]).namelist(); assert {'termux_grok/js/form_core.js','termux_grok/js/loader.js','termux_grok/js/bridge.html'} <= set(n), n"
 
   js:
     runs-on: ubuntu-latest
@@ -52,6 +53,6 @@ jobs:
       - name: Install jsdom
         working-directory: tests/js
         run: npm ci --no-audit --no-fund
-      - name: Bookmarklet JS tests (jsdom; fixture form, React-like input, fallback)
+      - name: Bookmarklet JS tests (jsdom; fixture form, loader, bridge tab, signed paste)
         working-directory: tests/js
         run: npm test

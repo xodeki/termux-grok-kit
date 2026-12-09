@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 CONFIG_PATH = "~/.config/termux-grok/form.json"
 BOOKMARKLET_PATH = "~/.config/termux-grok/bookmarklet.txt"
 DEFAULT_PORT = 8765
-BOOKMARK_LIMIT = 2000   # Brave on Android cuts a bookmark URL at 5,000; keep well under
+BOOKMARK_LIMIT = 4000   # Brave on Android cuts a bookmark URL at 5,000 (and may write ' as %27); keep under
 MAX_BODY = 1_000_000
 MAX_FIELDS = 150
 REF_RE = re.compile(r"^f\d{1,5}$")
@@ -123,13 +123,23 @@ def _check_token(token: str) -> None:
         raise ValueError("bad token")
 
 
-def page_js(token: str, port: int, js: str | None = None) -> str:
-    """The full in-page program (reader + filler + overlay) with the port / token it needs,
-    as ASCII. `form serve` serves exactly this at /tgfill.js; `--full` inlines it."""
-    _check_token(token)
+def page_js(token: str | None, port: int, js: str | None = None, mapping: dict | None = None) -> str:
+    """The full in-page program (reader + filler + overlay) with the port / token it needs, as ASCII.
+
+    * token given: what `/tgfill.js` serves and `--full` inlines;
+    * token None: no token inside (the bridge tab and `form copy-code` use this). When the loader runs it
+      through the bridge tab (`new Function('B', code)(tab)`), requests go through that tab; with port 0
+      it starts in copy / paste mode.
+    """
+    if token is not None:
+        _check_token(token)
     core = minify(ascii_js(js if js is not None else js_source()))
-    cfg = json.dumps({"port": int(port), "token": token})
-    return f"(function(){{{core}\nTG.run({cfg});}})();void 0"
+    c: dict = {"port": int(port), "token": token or ""}
+    if mapping is not None:
+        c["mapping"] = mapping
+    cfg = json.dumps(c).replace("</", "<\\/")
+    return (f"(function(){{{core}\nvar c={cfg};if(typeof B!=='undefined'&&B){{c.bridge=B;"
+            f"c.origin='http://127.0.0.1:'+c.port;}}TG.run(c);}})();void 0")
 
 
 _URL_SAFE = "!'()*-._~;:,/?=&+$@[]{}"
@@ -141,26 +151,39 @@ def build_bookmarklet(token: str, port: int, js: str | None = None) -> str:
     return "javascript:" + quote(page_js(token, port, js), safe=_URL_SAFE)
 
 
-LOADER_WARN = "termux-grok: cannot load the form code. Is termux-grok form serve running? Is this bookmark current? Some sites block bookmarklets: use screen do."
+def _js_file(name: str) -> str:
+    with open(os.path.join(os.path.dirname(__file__), "js", name), encoding="utf-8") as f:
+        return f.read()
 
-# fetch + new Function first (needs connect-src and unsafe-eval), then a <script src> (needs script-src),
-# then an alert. Code that fails inside new Function() is not run a second time through the script tag.
-LOADER_JS = (
-    "(function(){var P=%(port)d,T='%(token)s',U='http://127.0.0.1:'+P+'/tgfill.js',d=document;"
-    "function S(){var s=d.createElement('script');s.src=U+'?t='+T;"
-    "s.onerror=function(){alert('%(msg)s')};d.documentElement.appendChild(s)}"
-    "try{fetch(U,{headers:{'X-TG-Token':T},credentials:'omit',cache:'no-store',targetAddressSpace:'loopback'})"
-    ".then(function(r){if(!r.ok)throw 0;return r.text()})"
-    ".then(function(c){var f;try{f=new Function(c)}catch(e){S();return}f()},S)}catch(e){S()}})();void 0"
-)
+
+def loader_js(token: str, port: int) -> str:
+    _check_token(token)
+    src = minify(ascii_js(_js_file("loader.js"))).replace("\n", "")
+    return src.replace("__PORT__", str(int(port))).replace("__TOKEN__", token) + "void 0"
 
 
 def build_loader(token: str, port: int) -> str:
-    """A short bookmarklet (about 700 characters) that fetches the full code from `form serve`
-    with the token and runs it."""
+    """A short bookmarklet (about 3,000 characters) that fetches the full code from `form serve` with
+    the token and runs it; when the page cannot reach 127.0.0.1 it offers the bridge tab and the
+    signed clipboard code (see termux_grok/js/loader.js)."""
+    return "javascript:" + quote(loader_js(token, port), safe=_URL_SAFE)
+
+
+def bridge_html() -> str:
+    return _js_file("bridge.html")
+
+
+CODE_PREFIX = "/*tgcode:"
+
+
+def signed_code(token: str, port: int = 0, mapping: dict | None = None) -> str:
+    """`form copy-code` / `form clip`: the full program without a token (and, from `form clip`, the
+    checked mapping for one page), prefixed with its HMAC-SHA256 (key = the token). The loader runs it
+    only when the HMAC is right, so other clipboard text is never run and a mapping cannot be swapped."""
     _check_token(token)
-    code = LOADER_JS % {"port": int(port), "token": token, "msg": LOADER_WARN}
-    return "javascript:" + quote(code, safe=_URL_SAFE)
+    code = page_js(None, port, mapping=mapping)
+    mac = hmac.new(token.encode(), code.encode(), "sha256").hexdigest()
+    return f"{CODE_PREFIX}{mac}*/\n{code}"
 
 
 # ---------------------------------------------------------------------------- schema
@@ -314,8 +337,10 @@ class Validated:
     needs: list = field(default_factory=list)        # [(ref, label, why)]
     copied: list = field(default_factory=list)       # [label] confirm fields copied from their source
 
+    schema_id: str = ""
+
     def mapping(self) -> dict:
-        return {"fills": self.fills,
+        return {"schema_id": self.schema_id, "fills": self.fills,
                 "needs": [{"ref": r, "label": l, "why": w} for r, l, w in self.needs + self.rejected]}
 
 
@@ -331,6 +356,7 @@ def _is_consent(f: dict) -> bool:
 def validate(schema: dict, reply: dict, profile: str | None, extra: str | None = None) -> Validated:
     """Check Grok's reply against the schema. Nothing that fails is passed on to the page."""
     res = Validated()
+    res.schema_id = str(schema.get("id") or "")
     fields = {f["ref"]: f for f in schema["fields"]}
     order = [f["ref"] for f in schema["fields"]]
     corpus = "\n".join(x for x in (profile, extra) if x)
@@ -480,10 +506,18 @@ class FormServer(ThreadingHTTPServer):
         self.on_report = on_report or (lambda r: None)
         self.log = log or (lambda s: print(s, file=sys.stderr, flush=True))
         self.busy = threading.Lock()
-        self._script: str | None = None
+        self._scripts: dict = {}
         self.last_activity = time.monotonic()
         super().__init__((host, port), _Handler)
         self.port = self.server_address[1]
+
+    def handle_error(self, request, client_address):
+        """No tracebacks on the phone for a connection the browser dropped; one short line otherwise."""
+        e = sys.exc_info()[1]
+        if isinstance(e, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            self.log(f"  (connection closed by the browser: {type(e).__name__}; ignored)")
+        else:
+            self.log(f"  request failed: {type(e).__name__}: {str(e)[:120]}")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -491,8 +525,18 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "termux-grok"
     sys_version = ""
 
-    def log_message(self, fmt, *args):  # no request lines with paths / origins by default
+    def log_message(self, fmt, *args):  # the standard line would show the query (?t=TOKEN)
         pass
+
+    def log_request(self, code="-", size="-"):
+        """One line per request: method, path (no query), the Origin's host, status. No tokens, no values."""
+        try:
+            path = urlsplit(self.path or "").path or "-"
+        except ValueError:
+            path = "?"
+        origin = urlsplit(self.headers.get("Origin") or "").hostname if self.headers else None
+        code = getattr(code, "value", code)
+        self.server.log(f"{self.command or '-'} {path[:60]} from {origin or '-'} -> {code}")
 
     def _cors(self):
         origin = self.headers.get("Origin")
@@ -511,7 +555,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        self._write(body)
+
+    def _write(self, body: bytes) -> None:
+        """The page may already have closed the connection (a fire-and-forget report): not an error."""
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            self.server.log(f"  ({self.command} {urlsplit(self.path or '').path}: the page closed the connection "
+                            "before the answer; ignored)")
 
     def _host_ok(self) -> bool:
         return (self.headers.get("Host") or "").lower() in allowed_hosts(self.server.port)
@@ -533,15 +586,30 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._json(403, {"error": "bad host"})
         u = urlsplit(self.path)
+        if u.path == "/bridge":
+            # a fixed page without secrets; it reads the token from its URL fragment
+            body = bridge_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self._write(body)
+            return
         if u.path != "/tgfill.js":
             return self._json(404, {"error": "use POST"})
-        tok = self.headers.get("X-TG-Token") or (parse_qs(u.query).get("t") or [""])[0]
+        q = parse_qs(u.query)
+        tok = self.headers.get("X-TG-Token") or (q.get("t") or [""])[0]
         if not self._token_ok(tok):
             return self._json(401, {"error": "bad token"})
         self.server.last_activity = time.monotonic()
-        if self.server._script is None:
-            self.server._script = page_js(self.server.token, self.server.port)
-        body = self.server._script.encode("ascii")
+        bridge = (q.get("v") or [""])[0] == "bridge"
+        key = "bridge" if bridge else "page"
+        if key not in self.server._scripts:
+            self.server._scripts[key] = page_js(None if bridge else self.server.token, self.server.port)
+        body = self.server._scripts[key].encode("ascii")
         self.send_response(200)
         self._cors()
         self.send_header("Content-Type", "application/javascript; charset=utf-8")
@@ -549,7 +617,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        self._write(body)
 
     def do_POST(self):
         if not self._host_ok():
@@ -644,6 +712,65 @@ def clipboard_set(text: str) -> bool:
         return False
     r = subprocess.run(["termux-clipboard-set"], input=text.encode(), capture_output=True, timeout=20)
     return r.returncode == 0
+
+
+def looks_like_schema(text: str | None) -> dict | None:
+    """Form data copied by the page (clipboard mode), sanitised; None for anything else."""
+    t = (text or "").strip()
+    if not t.startswith("{") or '"fields"' not in t:
+        return None
+    try:
+        return sanitize_schema(json.loads(t))
+    except ValueError:
+        return None
+
+
+def clip_loop(token: str, mapper: Callable[[dict], "Validated"], *, get=None, put=None, sleep=time.sleep,
+              notify: Callable[[str], None] | None = None, log: Callable[[str], None] | None = None,
+              keypress: Callable[[float], bool] | None = None, interval: float = 1.0,
+              max_rounds: int | None = None) -> int:
+    """`form clip`: keep the signed code on the clipboard; when form data appears there, map it and
+    put back the code signed together with the mapping for that page. Returns the number of forms mapped.
+
+    Clipboard reads only work while Termux is in front (Android 10+), which is exactly when the user
+    switches here after tapping the bookmarklet."""
+    get = get or clipboard_get
+    put = put or clipboard_set
+    log = log or (lambda s: print(s, file=sys.stderr, flush=True))
+    notify = notify or (lambda s: None)
+    if not put(signed_code(token)):
+        raise SystemExit("cannot write the clipboard (pkg install termux-api, and the Termux:API app)")
+    log("Signed code copied. In Brave, on the form: tap tgfill. Then come back here.")
+    done_ids: set = set()
+    mapped = 0
+    rounds = 0
+    while max_rounds is None or rounds < max_rounds:
+        rounds += 1
+        if keypress and keypress(interval):
+            put(signed_code(token))
+            log("Signed code copied again.")
+            continue
+        if not keypress:
+            sleep(interval)
+        try:
+            schema = looks_like_schema(get())
+        except Exception:
+            schema = None
+        if not schema or (schema["id"] and schema["id"] in done_ids):
+            continue
+        done_ids.add(schema["id"])
+        log(f"form data: {len(schema['fields'])} field(s); asking Grok…")
+        try:
+            v = mapper(schema)
+        except Exception as e:
+            log(f"  Grok failed: {e}. The form data is still on the clipboard; press Enter to start over.")
+            continue
+        log(summarize(v))
+        put(signed_code(token, mapping=v.mapping()))
+        mapped += 1
+        log("Answer copied (signed). Back to Brave: tap tgfill again.")
+        notify(f"termux-grok: {len(v.fills)} to fill; back to the browser, tap tgfill")
+    return mapped
 
 
 def privacy_notice(profile_label: str | None) -> str:

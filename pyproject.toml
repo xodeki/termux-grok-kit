@@ -1,6 +1,6 @@
 [project]
 name = "termux-grok-kit"
-version = "0.2.1"
+version = "0.2.2"
 description = "Termux/Android tools around the Grok (xAI) API: fill web forms from a profile with a bookmarklet, e-mail OTP helper, Grok mail triage, Shizuku screen agent."
 readme = "README.md"
 license = { text = "MIT" }
@@ -14,4 +14,4 @@ termux-grok = "termux_grok.cli:main"
 packages = ["termux_grok"]
 
 [tool.setuptools.package-data]
-termux_grok = ["termux-url-opener", "js/*.js"]
+termux_grok = ["termux-url-opener", "js/*.js", "js/*.html"]

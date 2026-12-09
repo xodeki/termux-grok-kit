@@ -548,7 +548,9 @@ def cmd_form_bookmarklet(a) -> int:
         err("NEW token: the old bookmarklet no longer works; replace the bookmark's URL.")
     if not a.full:
         err("The loader fetches the full code from `termux-grok form serve` each time you tap it, so `form serve` "
-            "must be running, and a `git pull` needs no new bookmark (only a new token or port does).")
+            "must be running, and a `git pull` needs no new bookmark (only a new token or port does). If the page "
+            "cannot reach 127.0.0.1, its panel says why and offers 'Bridge tab' and 'Paste code' "
+            "(after `termux-grok form copy-code`).")
     err(f"""
 Register it in Brave (or Chrome), or replace the URL of the old bookmark:
   1. Open any page, tap the star / "Add bookmark" (Brave: ⋮ menu -> ☆).
@@ -560,6 +562,69 @@ Use it on a form:
      (the one with the star). Opening it from the bookmarks list does NOT work.
   3. The first time, allow "local network / localhost access" if the browser asks.""")
     return 0
+
+
+def cmd_form_copy_code(a) -> int:
+    from . import form
+    cfg = form.load_config()
+    if not cfg.get("token"):
+        raise SystemExit("no token yet: run `termux-grok form bookmarklet` first and register the bookmark")
+    text = form.signed_code(cfg["token"])
+    if a.print:
+        print(text)
+    if a.no_copy:
+        copied = False
+    else:
+        copied = form.clipboard_set(text)
+    err = lambda s: print(s, file=sys.stderr)
+    err(f"signed form code: {len(text)} characters (no token inside; signed with it)")
+    if copied:
+        err("Copied. In Brave, on the form: tap the bookmarklet, then 'Paste code' in its panel "
+            "(allow pasting if asked). It runs in copy / paste mode: 'Copy form data' -> `termux-grok form map` "
+            "-> 'Paste & fill'.")
+    elif not a.print:
+        raise SystemExit("not copied (no termux-clipboard-set: pkg install termux-api); use --print")
+    return 0
+
+
+def cmd_form_clip(a) -> int:
+    from . import form
+    cfg = form.load_config()
+    if not cfg.get("token"):
+        raise SystemExit("no token yet: run `termux-grok form bookmarklet` first and register the bookmark")
+    if not os.environ.get("XAI_API_KEY"):
+        from . import envfile
+        raise SystemExit("XAI_API_KEY is not set: " + envfile.hint())
+    label, text = _form_profile(a)
+    if not _form_confirm(a, label):
+        print("cancelled", file=sys.stderr)
+        return 1
+    mapper = form.make_mapper(text, model=a.model)
+
+    def keypress(timeout: float) -> bool:
+        import select
+        try:
+            r, _, _ = select.select([sys.stdin], [], [], timeout)
+        except (OSError, ValueError):
+            time.sleep(timeout)
+            return False
+        if r:
+            return sys.stdin.readline() != ""
+        return False
+
+    print("termux-grok form clip: clipboard mode (no localhost needed; for Brave on Android). "
+          "Enter = copy the code again, Ctrl+C = stop.", file=sys.stderr, flush=True)
+    try:
+        form.clip_loop(cfg["token"], mapper, keypress=keypress if sys.stdin.isatty() else None,
+                       notify=None if a.no_vibrate else _notify_quiet, interval=a.interval)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def _notify_quiet(msg: str) -> None:
+    from .agent import notify_finished
+    notify_finished(msg)
 
 
 def cmd_form_serve(a) -> int:
@@ -788,9 +853,18 @@ def build_parser() -> argparse.ArgumentParser:
     fb.add_argument("--print", action="store_true", help="also print it on stdout")
     fb.add_argument("--no-copy", action="store_true", help="do not copy it to the clipboard")
     fb.set_defaults(fn=cmd_form_bookmarklet)
+    fc = fs.add_parser("copy-code", help="copy the full fill code (signed) for the bookmarklet's 'Paste code' "
+                                         "(when the page cannot reach 127.0.0.1)")
+    fc.add_argument("--print", action="store_true", help="also print it on stdout")
+    fc.add_argument("--no-copy", action="store_true", help="do not copy it to the clipboard")
+    fc.set_defaults(fn=cmd_form_copy_code)
     fv = fs.add_parser("serve", help="local server for the bookmarklet (127.0.0.1 only)")
     fm2 = fs.add_parser("map", help="copy/paste mode: map form data from the clipboard, put the result back")
-    for x in (fv, fm2):
+    fl = fs.add_parser("clip", help="clipboard mode for browsers that block localhost (Brave on Android): "
+                                    "keeps the signed code on the clipboard and maps form data that appears there")
+    fl.add_argument("--interval", type=float, default=1.0, help="seconds between clipboard checks (default 1)")
+    fl.set_defaults(fn=cmd_form_clip)
+    for x in (fv, fm2, fl):
         x.add_argument("--profile", metavar="NAME", help="profile name (default: the only one, or a chooser)")
         x.add_argument("--no-profile", action="store_true", help="send no profile (nothing will be filled)")
         x.add_argument("--yes", action="store_true", help="skip the privacy notice")
