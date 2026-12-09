@@ -188,3 +188,23 @@ def choose_profile(
     if not choice or choice not in names:
         raise ProfileCancelled()
     return choice, read_profile_file(profile_path(choice))
+
+
+# A profile may hold ONE password for `screen do --allow-passwords`. That line is
+# removed from the text sent to api.x.ai in every case; only the CLI types it.
+SECRET_KEY_RE = re.compile(r"^\s*(?:password|パスワード|pass)\s*[:：=]\s*(.*?)\s*$", re.I)
+
+
+def split_secrets(text: str | None) -> tuple[str | None, dict]:
+    """(text without secret lines, {"password": value}). Never returns the secret in the text."""
+    if not text:
+        return text, {}
+    keep, secrets = [], {}
+    for ln in text.splitlines():
+        m = SECRET_KEY_RE.match(ln)
+        if m:
+            if m.group(1):
+                secrets["password"] = m.group(1)
+            continue
+        keep.append(ln)
+    return ("\n".join(keep) or None), secrets

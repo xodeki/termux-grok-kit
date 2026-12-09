@@ -88,7 +88,12 @@ class Rish:
         out = []
         while True:
             line = self._p.stdout.readline()
-            if not line or MARK in line:
+            if not line:
+                break
+            if MARK in line:
+                before = line.split(MARK, 1)[0]
+                if before:
+                    out.append(before)  # output without a trailing newline
                 break
             out.append(line)
         return "".join(out)

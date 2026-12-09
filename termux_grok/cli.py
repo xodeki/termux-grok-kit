@@ -311,6 +311,12 @@ def cmd_screen_do(a) -> int:
             print("profile selection cancelled", file=sys.stderr)
             return 1
         print(f"profile: {label}", file=sys.stderr)
+    profile, secrets = profiles.split_secrets(profile)   # a password line is never sent to the API
+    if a.allow_passwords and not secrets.get("password"):
+        raise SystemExit("--allow-passwords needs a 'password: ...' line in the chosen profile")
+    if secrets and not a.allow_passwords:
+        print("profile has a password line; it is not sent and not used (add --allow-passwords to fill "
+              "password fields with it)", file=sys.stderr)
     if not a.yes:
         extra = " and your local profile text" if profile else ""
         ans = input(
@@ -337,7 +343,9 @@ def cmd_screen_do(a) -> int:
         f"model: {model}, reasoning: {effort or 'default'}; "
         + (f"screenshots: JPEG q{a.jpeg_quality}, long edge {a.image_size}px"
            if prepare else "screenshots: full PNG")
-        + f"; batch up to {a.max_batch} actions",
+        + f"; batch up to {a.max_batch} actions"
+        + ("; targets: screenshot coordinates only" if a.no_ui_tree else "; targets: UI tree (exact element bounds)")
+        + ("; passwords: filled from the profile" if a.allow_passwords else "; passwords: left for you"),
         file=sys.stderr,
     )
     if a.open:
@@ -351,19 +359,31 @@ def cmd_screen_do(a) -> int:
     else:
         wait = agent.OPEN_SETTLE_WAIT if (a.open or a.return_to) else agent.DEFAULT_WAIT
     agent.countdown(wait)
-    executor = None if a.dry_run else agent.RishExecutor()
+    if a.dry_run:
+        # read-only: one-shot rish calls, no persistent input shell
+        device, observe, capture, dump_ui = None, None, shizuku.screencap_png, agent.oneshot_dump_ui
+    else:
+        device = agent.RishExecutor()   # one persistent rish shell: capture, UI tree and input
+        observe = getattr(device, "observe", None)
+        dump_ui = getattr(device, "dump_ui", None)
+        capture = None if observe else shizuku.screencap_png
+    executor = device
     try:
         res = agent.run_agent(
-            a.goal, client=client, capture=shizuku.screencap_png, executor=executor,
+            a.goal, client=client, observe=observe, capture=capture, dump_ui=dump_ui, executor=executor,
+            use_tree=not a.no_ui_tree, verify=not a.no_verify,
+            secrets=secrets, allow_passwords=a.allow_passwords,
             profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
             action_delay=a.action_delay, max_batch=a.max_batch, keyboard_limit=a.keyboard_limit,
             prepare=prepare, ask_kwargs=ask_kwargs,
-            foreground=agent.foreground_app, url_hint=url_hint,
+            foreground=((lambda: agent.foreground_app(run=lambda c: device.shell.run(c)))
+                        if hasattr(device, "shell") else agent.foreground_app),
+            url_hint=url_hint,
             confirm=(lambda q: agent.smart_confirm(q, notify=not a.no_alert)),
         )
     finally:
-        if executor is not None:
-            executor.close()
+        if device is not None:
+            device.close()
     t = res.timings
     if t:
         print(f"timing total {t.get('total', 0):.1f}s: capture {t.get('capture', 0):.1f}s, "
@@ -371,6 +391,8 @@ def cmd_screen_do(a) -> int:
               f"{t.get('actions', 0)} action(s) in {res.steps} step(s)", file=sys.stderr)
     if prepare is not None and prepare.method_name != "png":
         print(f"screenshots downscaled with {prepare.method_name}", file=sys.stderr)
+    if res.skipped:
+        print("password fields left for you: " + ", ".join(res.skipped), file=sys.stderr)
     print(f"result: {res.status} after {res.steps} step(s)", file=sys.stderr)
     return 0 if res.ok else 1
 
@@ -475,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     ss = s.add_subparsers(dest="screen_cmd", required=False)
     d = ss.add_parser(
         "do",
-        help="agent loop: look at the screen, ask Grok for one action, run it via rish, repeat",
+        help="agent loop: screenshot + UI tree -> Grok -> a batch of actions via rish, repeat",
         description="Screenshot-driven agent (one step at a time, not real-time video). "
                     "Stops and asks y/N before anything that submits, sends or buys.",
     )
@@ -491,8 +513,15 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--max-batch", type=int, default=8,
                    help="most actions executed per screenshot (default 8; 1 = one action per step)")
     d.add_argument("--keyboard-limit", type=float, default=0.55, metavar="FRACTION",
-                   help="after typing, targets lower than this fraction of the screen height (hidden by the "
-                        "keyboard) wait for a new screenshot (default 0.55)")
+                   help="where the keyboard is assumed to start (fraction of the screen height) when the app "
+                        "is not resized by it; targets below are scrolled to or the keyboard is hidden (default 0.55)")
+    d.add_argument("--no-ui-tree", action="store_true",
+                   help="do not read the UI tree (uiautomator); Grok answers with screenshot coordinates only")
+    d.add_argument("--no-verify", action="store_true",
+                   help="do not read each field back after typing (faster, less safe)")
+    d.add_argument("--allow-passwords", action="store_true",
+                   help="fill password fields with the 'password:' line of the profile (never sent to the API). "
+                        "Without it password fields are skipped and left for you")
     d.add_argument("--model", metavar="NAME",
                    help="Grok model for screen do (default grok-4.3, or $XAI_DO_MODEL; $XAI_MODEL is not used here)")
     d.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high", "xhigh", "omit"],

@@ -12,11 +12,17 @@ No third-party package is required. If one of these exists it is used
   3. ImageMagick    (`magick` or `convert`)  Termux: pkg install imagemagick
 
 With none of them the full PNG is sent (still correct, just slower).
+
+`screen do` captures with `screencap` WITHOUT -p (raw pixels, no PNG encoding on
+the phone, which is what made a capture take seconds). A RawFrame is turned into
+a JPEG directly by Pillow/ffmpeg, or into a PNG here with zlib level 1.
 """
 from __future__ import annotations
 
 import io
 import os
+import struct
+import zlib
 import shutil
 import subprocess
 import tempfile
@@ -44,6 +50,73 @@ class Prepared:
         return (self.sent_w, self.sent_h) != (self.real_w, self.real_h)
 
 
+@dataclass
+class RawFrame:
+    """Pixels from `screencap` without -p: width x height, 4 bytes per pixel."""
+    width: int
+    height: int
+    data: bytes
+    fmt: str = "RGBA"   # RGBA | RGBX | BGRA
+
+    def rgba(self) -> bytes:
+        """Pixel bytes in RGBA order (alpha forced opaque for RGBX)."""
+        if self.fmt == "BGRA":
+            b = bytearray(self.data)
+            b[0::4], b[2::4] = self.data[2::4], self.data[0::4]
+            return bytes(b)
+        if self.fmt == "RGBX":
+            b = bytearray(self.data)
+            b[3::4] = b"\xff" * (len(b) // 4)
+            return bytes(b)
+        return self.data
+
+
+# Android PixelFormat / HAL formats that screencap may report, all 4 bytes per pixel.
+_RAW_FORMATS = {1: "RGBA", 2: "RGBX", 5: "BGRA"}
+
+
+def parse_raw_screencap(buf: bytes) -> RawFrame:
+    """Parse `screencap` raw output: u32 width, height, format [, dataspace (Android 12+)] + pixels."""
+    if len(buf) < 16:
+        raise ValueError("raw screencap output is too short")
+    w, h, f = struct.unpack("<III", buf[:12])
+    if not (0 < w <= 10000 and 0 < h <= 10000):
+        raise ValueError(f"raw screencap has an implausible size {w}x{h}")
+    fmt = _RAW_FORMATS.get(f)
+    if fmt is None:
+        raise ValueError(f"raw screencap pixel format {f} is not supported")
+    need = w * h * 4
+    for header in (16, 12):
+        if len(buf) >= header + need and len(buf) - header - need < 64:
+            return RawFrame(w, h, bytes(buf[header:header + need]), fmt)
+    raise ValueError(f"raw screencap size mismatch ({len(buf)} bytes for {w}x{h})")
+
+
+def raw_to_png(frame: RawFrame, level: int = 1) -> bytes:
+    """Encode a RawFrame as an RGBA PNG (stdlib only; zlib level 1 keeps it fast)."""
+    w, h = frame.width, frame.height
+    px = frame.rgba()
+    stride = w * 4
+    rows = b"".join(b"\x00" + px[i:i + stride] for i in range(0, stride * h, stride))
+
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows, level))
+            + chunk(b"IEND", b""))
+
+
+def frame_size(img) -> tuple[int, int]:
+    if isinstance(img, RawFrame):
+        return img.width, img.height
+    return png_dimensions(img)
+
+
+def as_png(img) -> bytes:
+    return raw_to_png(img) if isinstance(img, RawFrame) else img
+
+
 def target_size(w: int, h: int, max_edge: int) -> tuple[int, int]:
     """Size with the long edge at most max_edge (never upscaled), aspect kept."""
     long_edge = max(w, h)
@@ -53,10 +126,13 @@ def target_size(w: int, h: int, max_edge: int) -> tuple[int, int]:
     return max(1, round(w * f)), max(1, round(h * f))
 
 
-def _pillow(png: bytes, size: tuple[int, int], quality: int) -> bytes:
+def _pillow(png, size: tuple[int, int], quality: int) -> bytes:
     from PIL import Image  # type: ignore
-    im = Image.open(io.BytesIO(png))
-    im.draft("RGB", size)
+    if isinstance(png, RawFrame):
+        im = Image.frombuffer("RGBA", (png.width, png.height), png.data, "raw", png.fmt, 0, 1)
+    else:
+        im = Image.open(io.BytesIO(png))
+        im.draft("RGB", size)
     im = im.convert("RGB")
     if im.size != size:
         im = im.resize(size, Image.LANCZOS if hasattr(Image, "LANCZOS") else Image.BILINEAR)
@@ -65,7 +141,8 @@ def _pillow(png: bytes, size: tuple[int, int], quality: int) -> bytes:
     return out.getvalue()
 
 
-def _via_files(cmd_for: Callable[[str, str], list[str]], png: bytes) -> bytes:
+def _via_files(cmd_for: Callable[[str, str], list[str]], png) -> bytes:
+    png = as_png(png)
     with tempfile.TemporaryDirectory(prefix="termux-grok-") as d:
         src, dst = os.path.join(d, "in.png"), os.path.join(d, "out.jpg")
         with open(src, "wb") as f:
@@ -75,9 +152,16 @@ def _via_files(cmd_for: Callable[[str, str], list[str]], png: bytes) -> bytes:
             return f.read()
 
 
-def _ffmpeg(png: bytes, size: tuple[int, int], quality: int) -> bytes:
+def _ffmpeg(png, size: tuple[int, int], quality: int) -> bytes:
     q = max(2, min(31, round(31 - quality * 0.29)))  # JPEG quality 1-100 -> mjpeg qscale 31-2
     w, h = size
+    if isinstance(png, RawFrame):
+        pix = {"RGBA": "rgba", "RGBX": "rgb0", "BGRA": "bgra"}[png.fmt]
+        r = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", pix,
+                            "-s", f"{png.width}x{png.height}", "-i", "-", "-vf", f"scale={w}:{h}",
+                            "-q:v", str(q), "-frames:v", "1", "-f", "mjpeg", "-"],
+                           input=png.data, capture_output=True, check=True, timeout=30)
+        return r.stdout
     return _via_files(lambda s, d: ["ffmpeg", "-v", "error", "-y", "-i", s, "-vf", f"scale={w}:{h}",
                                     "-q:v", str(q), "-frames:v", "1", d], png)
 
@@ -114,7 +198,7 @@ _UNSET = object()
 
 
 class Downscaler:
-    """Callable PNG -> Prepared. Falls back to the original PNG on any failure."""
+    """Callable (PNG bytes or RawFrame) -> Prepared. Falls back to a PNG on any failure."""
 
     def __init__(self, max_edge: int = DEFAULT_MAX_EDGE, quality: int = DEFAULT_QUALITY,
                  log: Callable[[str], None] | None = None, method=_UNSET) -> None:
@@ -130,17 +214,20 @@ class Downscaler:
             self._method = find_method()
         return self._method
 
-    def __call__(self, png: bytes) -> Prepared:
-        w, h = png_dimensions(png)
-        original = Prepared(png, "image/png", w, h, w, h, "png")
+    def __call__(self, png) -> Prepared:
+        w, h = frame_size(png)
+
+        def original() -> Prepared:
+            return Prepared(as_png(png), "image/png", w, h, w, h, "png")
+
         if self.max_edge <= 0:
-            return original
+            return original()
         m = self._lookup()
         if m is None:
             if not self._hinted:
                 self._hinted = True
                 self.log(INSTALL_HINT)
-            return original
+            return original()
         name, fn = m
         size = target_size(w, h, self.max_edge)
         try:
@@ -149,8 +236,8 @@ class Downscaler:
             if not self._hinted:
                 self._hinted = True
                 self.log(f"image downscale via {name} failed ({e}); uploading the full PNG")
-            return original
+            return original()
         if not data.startswith(b"\xff\xd8"):
-            return original
+            return original()
         self.method_name = name
         return Prepared(data, "image/jpeg", size[0], size[1], w, h, name)

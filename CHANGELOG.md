@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.4
+
+Fixes the v0.1.3 phone run where text landed in the wrong fields (taps hit the labels, so focus never moved) and coordinates mixed real-screen and downscaled pixels.
+
+- **Targets from the UI tree.** Every step reads the Android UI hierarchy (`uiautomator dump`, through rish) next to the screenshot. Input boxes (EditText, including form fields inside a Brave/Chrome WebView), buttons and checkboxes become a numbered list with labels, current values, hints and resource-ids. Grok answers with element ids (`{"type":"fill","id":3,"text":"..."}`) and the CLI taps the exact centre of that element's bounds. The browser's address bar is not listed (and its URL is not sent). An empty first WebView dump is retried once.
+- **One coordinate space for the fallback.** Without a usable tree, x,y are always pixels of the image that was sent (its size is in the prompt), validated against that size and mapped to real pixels. The step history now stays in that same space (v0.1.3 showed real-screen pixels in the history, so Grok copied them, e.g. y=1195 on a 1024-pixel image). Grok is told to tap inside the input box, never on its label.
+- **Reliable typing.** Before typing, the old text is deleted (MOVE_END + DEL × its length; Ctrl+A on Android 13+ in coordinate mode). After typing, the field is read back from the tree. If the value is wrong, a field that received the text by mistake is put back, focus on the target is checked, and the fill is retried once; if it still fails, the batch stops and Grok sees the current screen. `--no-verify` skips the read-back.
+- **Fields under the keyboard.** Instead of stopping the batch, the CLI hides the keyboard (BACK, only when `dumpsys input_method` reports it as shown) or scrolls the field into view with a slow swipe, reads the tree again and continues.
+- **Faster capture.** `screencap` without `-p` (raw pixels, no PNG compression on the phone) is written to `/sdcard/Download/.termux_grok_screen.raw` and read directly, in parallel with `uiautomator dump`, all in one persistent rish shell (v0.1.3 started rish several times per step and had the phone encode a PNG). Raw frames go straight to Pillow/ffmpeg or are PNG-encoded locally. The foreground app is taken from the tree instead of an extra `dumpsys` call. Without `termux-setup-storage`, the old PNG route is used and a note is printed.
+- **Passwords.** Password fields (`password="true"` or a パスワード/password label) are skipped and listed at the end (`password fields left for you: ...`). Text Grok supplies for a password field is never typed. With a `password: ...` line in the profile **and** `--allow-passwords`, the CLI types that value itself. The line is always stripped from the profile before sending, so it never reaches the API, the logs or the history; after a non-ASCII password the clipboard is emptied.
+- Confirmations also check the element's real text from the tree (a tap on "送信する" asks y/N even if Grok calls it "next"), and the prompt shows that text.
+- New flags: `--allow-passwords`, `--no-ui-tree`, `--no-verify`. `--keyboard-limit` is now only used when the app is not resized by the keyboard.
+- Tests: 318 tests. New uiautomator-format XML fixtures (synthetic, same structure as real dumps): a Brave WebView registration form, the same form with the keyboard up, an empty first WebView dump and a native login screen. Also a form simulator that reproduces the phone failure.
+
 ## v0.1.3
 
 `screen do` is much faster: fewer Grok round trips, smaller uploads, a faster model, shorter waits.

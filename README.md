@@ -50,13 +50,15 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **Confirmations while another app is in front.** A terminal `y/N` is useless if you are looking at Brave. When a submit-like tap needs your OK and Termux is not in front, the CLI shows a **Termux:API dialog** (`termux-dialog confirm`) on top of the other app, and sends a notification and a short vibration (`termux-notification`, `termux-vibrate`; `--no-alert` turns those off). If Termux:API is not installed, or Termux is in front, it falls back to the terminal `y/N`.
 
-`screen do` is a **screenshot-driven agent loop**. It works **from still screenshots – it is not real-time video**: one screenshot, one Grok call, then a **batch** of actions (all the visible form fields at once) executed through `input`; a new screenshot is taken only to verify, scroll or continue. A step takes a few seconds.
+`screen do` is a **screenshot-driven agent loop**. It works **from still screenshots – it is not real-time video**: one screenshot plus the **Android UI tree** (`uiautomator dump`), one Grok call, then a **batch** of actions (all the form fields at once) executed through `input`; a new screenshot is taken only to verify, scroll or continue. A step takes a few seconds.
+
+**How fields are targeted (v0.1.4).** The UI tree lists every input box with its exact bounds – also the form fields inside a Brave/Chrome page. Grok gets a numbered list (`[5] field "メールアドレス" (empty)`, `[7] field "パスワード" PASSWORD`, `[12] button "確認画面へ進む"`) next to the screenshot and answers with element ids (`{"type":"fill","id":5,"text":"…"}`); the CLI taps the **centre of that input box** (never the label next to it). For each field it then clears the old text, types, **reads the field back from the tree** and retries once if the value is wrong (also repairing a field the text landed in by mistake). Fields under the keyboard or below the visible area are reached by hiding the keyboard or scrolling, then the tree is read again. Only when there is no usable tree (some games, canvas apps, `--no-ui-tree`) Grok answers with x,y pixels **of the screenshot it was sent** (its size is stated in the prompt), which the CLI maps to real screen pixels.
 
 ```mermaid
 flowchart LR
-    A["screenshot (screencap via rish)"] --> B["Grok vision: goal + history + screen size + profile"]
-    B --> C{"a batch of JSON actions"}
-    C -- "tap, type, swipe, back, wait" --> D["input via rish"]
+    A["screenshot + UI tree (screencap, uiautomator via rish)"] --> B["Grok vision: goal + numbered elements + history + profile"]
+    B --> C{"a batch of JSON actions (element ids)"}
+    C -- "fill, tap, swipe, back, wait" --> D["input via rish: exact element centre, clear, type, read back"]
     D --> A
     C -- "ask_confirm" --> E["you answer y/N"]
     E -- "y" --> D
@@ -64,22 +66,23 @@ flowchart LR
     C -- "done" --> F
 ```
 
-Actions Grok may return (a JSON `{"actions":[…]}` list per screenshot): `fill x,y,text` (tap the field, then type) · `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`.
+Actions Grok may return (a JSON `{"actions":[…]}` list per screenshot): `fill id,text` (tap the field, clear, type, check) · `fill id,secret:password` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done` (`x,y` instead of `id` only without a UI tree).
 
 **Typical use – filling a prize-draw / application form (抽選応募フォーム) and stopping before submit.** Put your name, address and phone in a local profile file, open the form in your browser, and run the command above. Grok taps each field, types the matching value from your profile, scrolls, and finally returns `done` with “all fields filled; the submit button is left for you”. The last tap on 応募 / 送信 is yours. If the goal does include submitting, the CLI stops and asks `[y/N]` first.
 
 Safety model:
 
-* **Confirmation before submit-like taps.** The model is instructed to return `ask_confirm` (never `tap`) for anything that submits, sends, purchases, applies or confirms (送信 / 応募 / 購入 / 確定 / 注文 …). The CLI does not rely on that: a `tap` whose label or reason matches the same keywords is turned into a `y/N` prompt too. `--yes` skips only the privacy notice; **confirmations can never be skipped**.
-* **A batch always stops before a submit-like action** (it then needs your `y/N`, and the rest of the batch is dropped). It is also cut after a swipe/back and before targets that the keyboard will cover. The cap is `--max-batch` (default 8).
+* **Confirmation before submit-like taps.** The model is instructed to return `ask_confirm` (never `tap`) for anything that submits, sends, purchases, applies or confirms (送信 / 応募 / 購入 / 確定 / 注文 …). The CLI does not rely on that: a `tap` whose label, reason **or the element's own text in the UI tree** matches the same keywords is turned into a `y/N` prompt too (the prompt shows the element's real text). `--yes` skips only the privacy notice; **confirmations can never be skipped**.
+* **A batch always stops before a submit-like action** (it then needs your `y/N`, and the rest of the batch is dropped). It is also cut after a swipe/back and after a field that could not be filled correctly (Grok then sees the current screen). The cap is `--max-batch` (default 8).
 * **`--dry-run`** prints the planned batch and executes nothing.
 * **`--max-steps`** (default 15), a settle **`--delay`** (default 0.5 s) and a stop after three identical actions in a row.
 * Actions are validated: unknown actions, coordinates outside the screen and text with newlines are rejected and never executed.
-* Passwords, card numbers and one-time codes are never typed; Grok is told to hand those back to you. On-screen text is treated as untrusted data, not as instructions.
-* Typing: ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten).
+* **Passwords are never typed from Grok's answer.** Password fields (`password="true"` in the UI tree, or labelled パスワード/password) are **skipped and listed for you** at the end (`password fields left for you: …`). Only if your profile has a `password: …` line **and** you pass `--allow-passwords` does the CLI type that value itself; the line is removed from the profile text before anything is sent, so it never reaches api.x.ai, the logs or the step history. Card numbers and one-time codes are never typed. On-screen text (and the UI tree) is treated as untrusted data, not as instructions.
+* Typing: existing text is deleted first (`MOVE_END` + `DEL` × its length); ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten; after a password the clipboard is emptied).
+* The keyboard is hidden with BACK only when `dumpsys input_method` says it is up, so BACK never leaves the page by accident.
 * Screens that Android marks as secure (some banking/DRM apps) appear black in screenshots; the tool does not try to get around that.
 
-**Profiles (local, never in the repo) – one per person.** Each profile is a file `~/.config/termux-grok/profiles/<name>` (the file name is the profile name), `chmod 600`. Free text, one `key: value` per line, `#` lines ignored; see [`profiles.example/`](profiles.example) (two family members, fake data). The whole file is sent to api.x.ai with every step, so include only what forms need, and never passwords or card data.
+**Profiles (local, never in the repo) – one per person.** Each profile is a file `~/.config/termux-grok/profiles/<name>` (the file name is the profile name), `chmod 600`. Free text, one `key: value` per line, `#` lines ignored; see [`profiles.example/`](profiles.example) (two family members, fake data). The whole file is sent to api.x.ai with every step, so include only what forms need, and never card data. One exception: an optional `password: …` line is **never** sent (it is stripped locally) and is used only with `--allow-passwords`.
 
 ```sh
 mkdir -p ~/.config/termux-grok/profiles
@@ -111,7 +114,7 @@ Needs Shizuku + `rish` (taps and screenshots). Respect each site's terms: this i
 flowchart LR
     subgraph Android phone
       T[Termux<br/>termux_grok CLI]
-      S[Shizuku + rish<br/>screencap / input keyevent]
+      S[Shizuku + rish<br/>screencap / uiautomator / input]
       A[Termux:API<br/>clipboard, vibrate]
     end
     M[(Your mailbox<br/>IMAP, read-only)]
@@ -168,6 +171,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 
 ```sh
 python -m termux_grok screen do "<goal>" --dry-run   # print the planned batch only (safe first test)
+python -m termux_grok screen do "<goal>" --allow-passwords   # also fill password fields from the profile's password: line
+python -m termux_grok screen do "<goal>" --no-ui-tree        # screenshot coordinates only (apps without a usable UI tree)
 python -m termux_grok screen do "<goal>" --model grok-4.20-0309-non-reasoning --image-size 800 --delay 0.3   # tune speed
 python -m termux_grok screen do "<goal>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<goal>" --wait 10    # 10 s countdown to switch apps by hand
@@ -240,20 +245,29 @@ Each Grok round trip costs seconds, so `screen do` is built to need as few as po
 
 | What | How |
 |---|---|
-| **Batching** | One screenshot → up to `--max-batch` (8) actions. `fill` = tap the field + type. All visible fields are filled in one go; the next screenshot only verifies, scrolls or continues. Submit-like actions always stop the batch. After the first text entry, targets below `--keyboard-limit` (55 % of the screen height, where the keyboard will be) wait for the next screenshot, and a swipe/back ends the batch because coordinates are then stale. |
+| **Batching** | One screenshot → up to `--max-batch` (8) actions. `fill` = tap the field, clear, type, read back. All fields are filled in one go, including those under the keyboard or below the visible area (the CLI hides the keyboard or scrolls and re-reads the tree); the next screenshot only verifies or continues. Submit-like actions always stop the batch, and so does a swipe/back. Without a UI tree, `--keyboard-limit` (55 % of the screen height) is where the keyboard is assumed to start. |
+| **Faster capture** | `screencap` **without `-p`** (raw pixels: no PNG compression on the phone, which took seconds) into `/sdcard/Download/.termux_grok_screen.raw`, read directly by Termux, while `uiautomator dump` runs **in parallel**, all in the **one persistent rish shell** (no `rish` start-up per step, no separate delete call). The foreground app comes from the UI tree instead of an extra `dumpsys`. Needs `termux-setup-storage` once; without it the older PNG route is used and a note is printed. |
+| **Read-back cost** | Each `fill` reads the tree once after typing (about 1–2 s for `uiautomator dump` on a typical phone; this is what catches text in the wrong field). `--no-verify` skips the read-back for speed. |
 | **Smaller screenshots** | The PNG (~1080×2400, MBs) is shrunk to a JPEG with a **1024 px long edge, quality 70** (`--image-size`, `--jpeg-quality`; `--image-size 0` sends the full PNG). Coordinates are mapped back to real pixels. Needs one of Pillow, `ffmpeg` or ImageMagick (first found is used): `pkg install python-pillow` is the fastest; without any, the full PNG is sent. |
 | **Faster model** | Default **`grok-4.3` with `reasoning.effort = "none"`**: it accepts images and is the only Grok 4.x model whose reasoning can be switched off (per the [xAI docs](https://docs.x.ai/docs/guides/reasoning)). `--model NAME` or `$XAI_DO_MODEL` overrides it (`$XAI_MODEL` is not used for `screen do`); `--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` overrides the effort. Defaults by model: `grok-4.5/4.6/4.7` → `low`; others, e.g. `grok-4.20-0309-non-reasoning` → not sent. If the API rejects the setting, it is retried once without it. |
 | **Less waiting** | Settle time after a batch is `--delay 0.5` (was 1.0); pause between actions in a batch is `--action-delay 0.2`. Set both to `0` to test the floor. |
 | **Timings** | Every step prints where the time went, and the run ends with totals: |
 
 ```
-[2/15] fill (231,380) "名前" 4 char(s)
-[2/15] fill (231,520) "フリガナ" 8 char(s)
-[2/15] timing: capture 1.1s, prepare 0.2s, api 3.4s, exec 1.2s (2 actions)
-timing total 12.8s: capture 3.3s, prepare 0.6s, api 6.9s, exec 1.8s; 5 action(s) in 3 step(s)
+[1/12] UI tree: 7 field(s), 4 button(s)/checkbox(es)
+[1/12] fill #3 "お名前" 5 char(s)
+[1/12] fill #7 "パスワード" (password field)
+[1/12]   fill "お名前": OK (value checked)
+[1/12] skipping password field "パスワード": left for you (see --allow-passwords)
+[1/12] hiding the keyboard to reach #9 field "電話番号"
+[1/12] timing: capture 0.9s, prepare 0.2s, api 3.4s, exec 9.8s (5 actions), 5 UI check(s)
+timing total 16.1s: capture 1.8s, prepare 0.4s, api 5.0s, exec 9.8s; 5 action(s) in 2 step(s)
+password fields left for you: パスワード, パスワード確認
 ```
 
-*Estimate, not a measurement:* before, a form with N text fields took about 2N screenshot + Grok round trips (tap, then type), each roughly 4–8 s on a phone, i.e. about N × 10 s plus verification. With batching, a smaller JPEG and `grok-4.3` without reasoning, the same form should need about N/3 round trips of roughly 2–4 s, so **roughly 3–6× faster**; the timing lines will show the real numbers on your phone. Sending a large PNG and a reasoning-heavy model are the usual causes of slow steps.
+(Example output; the numbers are illustrative, not measured.) `capture` covers the screenshot and the UI tree together.
+
+*Estimate from v0.1.3, not a measurement:* before, a form with N text fields took about 2N screenshot + Grok round trips (tap, then type), each roughly 4–8 s on a phone, i.e. about N × 10 s plus verification. With batching, a smaller JPEG and `grok-4.3` without reasoning, the same form should need about N/3 round trips of roughly 2–4 s, so **roughly 3–6× faster**; the timing lines will show the real numbers on your phone. Sending a large PNG and a reasoning-heavy model are the usual causes of slow steps.
 
 ### Tests
 
@@ -261,7 +275,7 @@ timing total 12.8s: capture 3.3s, prepare 0.6s, api 6.9s, exec 1.8s; 5 action(s)
 python -m unittest discover -s tests -v
 ```
 
-The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (batching, the submit/keyboard/swipe cut-offs, coordinate mapping from downscaled screenshots, per-step timings, action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (UI-tree parsing with uiautomator-format XML fixtures – synthetic, built with the same structure as real dumps – of a Brave/Chromium WebView registration form, the same form with the keyboard up, an empty first WebView dump and a native login screen; a small form simulator that reproduces the phone failure – taps outside the input box do not move focus – and checks exact-centre taps, read-back and repair, clearing, keyboard hiding/scrolling, and that password fields are skipped or filled only from the profile without the value ever appearing in prompts or logs; raw `screencap` parsing; batching, the submit/keyboard/swipe cut-offs, coordinate mapping from downscaled screenshots, per-step timings, action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -346,26 +360,30 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **他のアプリが前面のときの確認。** Brave を見ているときにターミナルの `y/N` は使えません。送信系のタップに確認が必要で Termux が前面でないときは、**Termux:API のダイアログ**（`termux-dialog confirm`）を他のアプリの上に表示し、通知と短い振動も送ります（`termux-notification`、`termux-vibrate`。`--no-alert` で無効）。Termux:API がない場合や Termux が前面の場合は、ターミナルの `y/N` になります。
 
-`screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを見て動くもので、リアルタイム動画ではありません**。スクリーンショット1枚 → Grok 1回 → 見えているフォーム欄などの**まとめて**の操作（バッチ）を `input` で実行し、確認・スクロール・続行のときだけ新しいスクリーンショットを撮ります。1ステップは数秒です。
+`screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを見て動くもので、リアルタイム動画ではありません**。スクリーンショット1枚と **Android のUIツリー**（`uiautomator dump`）→ Grok 1回 → フォーム欄などを**まとめて**操作（バッチ）して `input` で実行し、確認・スクロール・続行のときだけ新しいスクリーンショットを撮ります。1ステップは数秒です。
 
-流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作リスト → `rish` の `input` でまとめて実行 → 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
+**欄の狙い方（v0.1.4）。** UIツリーには、Brave/Chrome のページ内のフォーム欄も含め、すべての入力欄の正確な位置が載っています。Grok には番号付きの一覧（`[5] field "メールアドレス" (empty)`、`[7] field "パスワード" PASSWORD`、`[12] button "確認画面へ進む"`）をスクリーンショットと一緒に渡し、要素の番号で答えてもらいます（`{"type":"fill","id":5,"text":"…"}`）。CLI はその**入力欄の中央**をタップします（横のラベルではなく）。各欄で、元の文字を消してから入力し、**UIツリーで値を読み直して**、違っていれば1回だけやり直します（間違って別の欄に入った文字も元に戻します）。キーボードの下や画面外の欄は、キーボードを閉じるかスクロールしてから、ツリーを読み直して入力します。使えるツリーがないとき（一部のゲーム・canvas アプリ、`--no-ui-tree`）だけ、**送ったスクリーンショット上の** x,y ピクセル（サイズはプロンプトに明記）で答えてもらい、CLI が実画面のピクセルに変換します。
 
-返される操作（スクリーンショット1枚につき JSON の `{"actions":[…]}`）: `fill x,y,text`（欄をタップして入力）· `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`
+流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作リスト（要素番号）→ `rish` の `input` でまとめて実行（要素の中央をタップ・消去・入力・読み直し）→ 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
+
+返される操作（スクリーンショット1枚につき JSON の `{"actions":[…]}`）: `fill id,text`（欄をタップ・消去・入力・確認）· `fill id,secret:password` · `tap id` · `type text` · `swipe` · `back` · `wait` · `ask_confirm id` · `done`（UIツリーがないときだけ `id` の代わりに `x,y`）
 
 **代表的な使い方: 抽選応募フォームの自動入力（送信の手前で止まる）。** 氏名・住所・電話番号をローカルのプロフィールファイルに書き、ブラウザでフォームを開いて上のコマンドを実行します。Grok が各欄をタップし、プロフィールの値を入力し、スクロールして、最後に「全項目を入力しました。送信ボタンはあなたが押してください」と `done` を返します。応募/送信の最後の一押しはあなたです。指示に送信まで含めた場合も、CLI がまず `[y/N]` で止まります。
 
 安全設計:
 
 - **送信系のタップの前に確認。** モデルには、送信・購入・応募・確定（送信 / 応募 / 購入 / 確定 / 注文 など）を `tap` ではなく `ask_confirm` で返すよう指示しています。CLI はそれを信用せず、同じキーワードに一致するラベル/理由の `tap` も `y/N` に切り替えます。`--yes` はプライバシー確認を省くだけで、**操作の確認は決して省けません**。
-- **バッチは送信系の操作の手前で必ず止まります**（そこで `y/N` を確認し、残りは破棄）。スワイプ/戻るの後と、キーボードで隠れる位置の前でも区切ります。上限は `--max-batch`（既定8）。
+- **バッチは送信系の操作の手前で必ず止まります**（そこで `y/N` を確認し、残りは破棄）。スワイプ/戻るの後と、正しく入力できなかった欄の後でも区切ります（Grok が今の画面を見直します）。上限は `--max-batch`（既定8）。
 - **`--dry-run`** は予定のバッチを表示するだけで何も実行しません。
 - **`--max-steps`**（既定15）、バッチ後の待ち **`--delay`**（既定0.5秒）、同じ操作が3回続いたら停止。
 - 操作は検証します。未知の操作、画面外の座標、改行を含むテキストは拒否され、実行されません。
-- パスワード・カード番号・ワンタイムコードは入力せず、あなたに返すよう指示しています。画面上の文字は「信頼できないデータ」として扱い、指示としては従いません。
-- 入力: ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます）。
+- **パスワードを Grok の答えから入力することはありません。** パスワード欄（UIツリーの `password="true"`、またはパスワード/password というラベル）は**飛ばして、最後に一覧で知らせます**（`password fields left for you: …`）。プロフィールに `password: …` の行があり、**かつ** `--allow-passwords` を付けたときだけ、CLI がその値を自分で入力します。この行は送信前にプロフィールから取り除くので、api.x.ai にもログにも履歴にも出ません。カード番号・ワンタイムコードは入力しません。画面上の文字（UIツリーも）は「信頼できないデータ」として扱い、指示としては従いません。
+- 送信系の判定には、Grok のラベルに加えて **UIツリー上のボタンの実際の文字**も使います（確認ダイアログにはその文字を表示）。
+- キーボードを閉じる BACK は、`dumpsys input_method` でキーボードが出ていると分かったときだけ送ります（誤ってページを戻らないように）。
+- 入力: 先に既存の文字を消します（`MOVE_END` + 文字数ぶんの `DEL`）。ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます。パスワードの後は空にします）。
 - Android が保護している画面（一部の銀行/DRMアプリ）はスクリーンショットが黒くなります。それを回避する処理はしません。
 
-**プロフィール（ローカルのみ・リポジトリには入りません）— 1人1ファイル。** `~/.config/termux-grok/profiles/<名前>` に置きます（ファイル名がプロフィール名）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、`#` で始まる行は無視されます。家族2人分のダミー [`profiles.example/`](profiles.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、パスワードやカード情報は絶対に書かないでください。
+**プロフィール（ローカルのみ・リポジトリには入りません）— 1人1ファイル。** `~/.config/termux-grok/profiles/<名前>` に置きます（ファイル名がプロフィール名）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、`#` で始まる行は無視されます。家族2人分のダミー [`profiles.example/`](profiles.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、カード情報は絶対に書かないでください。例外として、任意の `password: …` 行は**送信されず**（ローカルで取り除きます）、`--allow-passwords` のときだけ使われます。
 
 ```sh
 mkdir -p ~/.config/termux-grok/profiles
@@ -417,6 +435,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 
 ```sh
 python -m termux_grok screen do "<指示>" --dry-run   # 予定のバッチを表示するだけ（安全な初回テスト）
+python -m termux_grok screen do "<指示>" --allow-passwords   # パスワード欄もプロフィールの password: 行で入力
+python -m termux_grok screen do "<指示>" --no-ui-tree        # スクリーンショットの座標だけで操作（UIツリーが使えないアプリ）
 python -m termux_grok screen do "<指示>" --model grok-4.20-0309-non-reasoning --image-size 800 --delay 0.3   # 速度の調整
 python -m termux_grok screen do "<指示>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<指示>" --wait 10    # 手動でアプリを切り替えるための10秒カウントダウン
@@ -500,20 +520,29 @@ Grok への往復は1回で数秒かかるので、`screen do` は往復を減�
 
 | 項目 | 内容 |
 |---|---|
-| **バッチ実行** | スクリーンショット1枚で最大 `--max-batch`（8）個の操作。`fill` は「欄をタップして入力」。見えている欄を一度に入力し、次のスクリーンショットは確認・スクロール・続行のためだけに撮ります。送信系の操作では必ずバッチが止まります。最初の入力のあと、`--keyboard-limit`（画面の高さの55%、キーボードが出る位置）より下の対象は次のスクリーンショットまで待ち、スワイプ/戻るでバッチは終了します（座標がずれるため）。 |
+| **バッチ実行** | スクリーンショット1枚で最大 `--max-batch`（8）個の操作。`fill` は「欄をタップ・消去・入力・読み直し」。キーボードの下や画面外の欄も含めて一度に入力します（CLI がキーボードを閉じるかスクロールして、ツリーを読み直します）。次のスクリーンショットは確認・続行のためだけに撮ります。送信系の操作とスワイプ/戻るでは必ずバッチが止まります。UIツリーがないときは、`--keyboard-limit`（画面の高さの55%）をキーボードの上端とみなします。 |
+| **撮影を速く** | `screencap` を **`-p` なし**（生ピクセル。スマホ側のPNG圧縮が数秒かかっていました）で `/sdcard/Download/.termux_grok_screen.raw` に書き、Termux が直接読みます。同時に `uiautomator dump` を**並行して**実行し、すべて**1本の常駐 rish シェル**で行います（ステップごとの rish 起動や削除用の呼び出しなし）。前面アプリも追加の `dumpsys` ではなく UIツリーから取ります。最初に1回 `termux-setup-storage` が必要で、ないときは従来のPNG経路を使い、その旨を表示します。 |
+| **読み直しのコスト** | 各 `fill` の入力後にツリーを1回読みます（一般的なスマホで `uiautomator dump` は1〜2秒程度。別の欄に入った文字を見つけるための処理です）。速さ優先なら `--no-verify` で省けます。 |
 | **スクリーンショットを小さく** | PNG（約1080×2400、数MB）を、**長辺1024px・品質70のJPEG**に縮小します（`--image-size`、`--jpeg-quality`。`--image-size 0` でPNGのまま）。座標は実際の画面ピクセルに戻します。Pillow・`ffmpeg`・ImageMagick のどれかが必要で（最初に見つかったものを使用）、`pkg install python-pillow` が最速です。どれもなければPNGをそのまま送ります。 |
 | **速いモデル** | 既定は **`grok-4.3` + `reasoning.effort = "none"`**。画像入力に対応し、推論をオフにできる唯一の Grok 4.x モデルです（[xAIドキュメント](https://docs.x.ai/docs/guides/reasoning)）。`--model 名前` または `$XAI_DO_MODEL` で変更できます（`screen do` は `$XAI_MODEL` を使いません）。`--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` で強度も変更可。モデル別の既定: `grok-4.5/4.6/4.7` は `low`、`grok-4.20-0309-non-reasoning` などは送信しません。APIが設定を拒否した場合は、設定なしで1回だけ再試行します。 |
 | **待ち時間を短く** | バッチ後の待ちは `--delay 0.5`（以前は1.0）、バッチ内の操作間は `--action-delay 0.2`。下限を試すなら両方 `0`。 |
 | **所要時間の表示** | ステップごとに内訳を表示し、最後に合計を出します: |
 
 ```
-[2/15] fill (231,380) "名前" 4 char(s)
-[2/15] fill (231,520) "フリガナ" 8 char(s)
-[2/15] timing: capture 1.1s, prepare 0.2s, api 3.4s, exec 1.2s (2 actions)
-timing total 12.8s: capture 3.3s, prepare 0.6s, api 6.9s, exec 1.8s; 5 action(s) in 3 step(s)
+[1/12] UI tree: 7 field(s), 4 button(s)/checkbox(es)
+[1/12] fill #3 "お名前" 5 char(s)
+[1/12] fill #7 "パスワード" (password field)
+[1/12]   fill "お名前": OK (value checked)
+[1/12] skipping password field "パスワード": left for you (see --allow-passwords)
+[1/12] hiding the keyboard to reach #9 field "電話番号"
+[1/12] timing: capture 0.9s, prepare 0.2s, api 3.4s, exec 9.8s (5 actions), 5 UI check(s)
+timing total 16.1s: capture 1.8s, prepare 0.4s, api 5.0s, exec 9.8s; 5 action(s) in 2 step(s)
+password fields left for you: パスワード, パスワード確認
 ```
 
-*見積もりです（実測ではありません）:* これまで、テキスト欄 N 個のフォームは、スクリーンショット + Grok の往復が約 2N 回（タップ、入力）で、1回あたり実機で4〜8秒程度、つまり約 N × 10秒 + 確認でした。バッチ実行・小さいJPEG・推論なしの `grok-4.3` なら、同じフォームは往復が約 N/3 回、1回あたり2〜4秒程度になるはずで、**おおよそ3〜6倍速い**見込みです。実際の数字は、スマホ上のタイミング表示で確認できます。遅いステップの主因は、大きなPNGと推論の重いモデルです。
+（出力例です。数字は説明用で、実測ではありません。）`capture` はスクリーンショットとUIツリーをまとめた時間です。
+
+*v0.1.3 時点の見積もりです（実測ではありません）:* これまで、テキスト欄 N 個のフォームは、スクリーンショット + Grok の往復が約 2N 回（タップ、入力）で、1回あたり実機で4〜8秒程度、つまり約 N × 10秒 + 確認でした。バッチ実行・小さいJPEG・推論なしの `grok-4.3` なら、同じフォームは往復が約 N/3 回、1回あたり2〜4秒程度になるはずで、**おおよそ3〜6倍速い**見込みです。実際の数字は、スマホ上のタイミング表示で確認できます。遅いステップの主因は、大きなPNGと推論の重いモデルです。
 
 ### `screen` が `invalid_image` になるとき
 

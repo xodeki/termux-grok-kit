@@ -5,7 +5,8 @@
 #   nano ~/.config/termux-grok/profiles/taro       # replace the fake data
 # One file per person; the file name is the profile name. Free text, one "key: value" per line.
 # The WHOLE file is sent to api.x.ai on every step, so put in only what a form needs.
-# Never put passwords, card numbers or security codes here.
+# Never put card numbers or security codes here. An optional "password: ..." line is
+# removed before sending (never sent) and used only with screen do --allow-passwords.
 氏名: 山田 太郎
 フリガナ: ヤマダ タロウ
 生年月日: 1985-04-01
