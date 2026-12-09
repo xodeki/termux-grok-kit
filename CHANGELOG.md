@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.3
+
+`screen do` is much faster: fewer Grok round trips, smaller uploads, a faster model, shorter waits.
+
+- **Batch actions.** Grok may reply `{"actions":[...]}` with several actions per screenshot (cap: `--max-batch`, default 8). New combined **`fill`** action (tap the field, then type). The next screenshot is taken only to verify, scroll or continue. A single action object is still accepted.
+- **Safety kept.** A batch stops before any submit-like action (`ask_confirm`, a risky `tap`, or a `fill` labelled 送信/応募/購入/…): it needs the usual y/N and the rest of the batch is dropped. A swipe/back also ends the batch, and after the first text entry targets below `--keyboard-limit` (55 % of the screen height) wait for a new screenshot because the keyboard covers them. Invalid replies are rejected as a whole; nothing is half-executed. `--dry-run` prints the planned batch.
+- **Smaller screenshots.** The PNG is shrunk to a JPEG (long edge 1024 px, quality 70) before upload, and coordinates are mapped back to real screen pixels (`--image-size`, `--jpeg-quality`; `0` = full PNG). Uses Pillow, `ffmpeg` or ImageMagick, whichever exists (`pkg install python-pillow` recommended); otherwise it falls back to the full PNG with a hint.
+- **Faster default model for `screen do`:** `grok-4.3` with `reasoning.effort = none` (images supported; the only Grok 4.x model that can disable reasoning). `--model`, `$XAI_DO_MODEL` and `--reasoning-effort` override it; `$XAI_MODEL` is not used for `screen do`. If the API rejects the reasoning setting, the call is retried once without it.
+- **Less waiting.** `--delay` default 1.0 → 0.5 s; new `--action-delay` (0.2 s) between actions in a batch.
+- **Timings.** Every step prints `capture / prepare / api / exec` seconds; the run ends with totals.
+- Tests: 274 (new `tests/test_batch.py`), CI also runs the real JPEG downscale tests with Pillow.
+
 ## v0.1.2
 
 Share-from-Brave workflow and multiple profiles for `screen do`.

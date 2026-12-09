@@ -411,7 +411,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(a.max_steps, 15)
         self.assertFalse(a.dry_run)
         self.assertFalse(a.yes)
-        self.assertEqual(a.delay, 1.0)
+        self.assertEqual(a.delay, 0.5)
         self.assertIsNone(a.profile)
         self.assertFalse(a.no_profile)
 

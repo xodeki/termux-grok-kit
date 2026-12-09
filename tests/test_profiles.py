@@ -400,7 +400,8 @@ class ShareHelper(unittest.TestCase):
             with open(backup) as f:
                 self.assertIn("old helper", f.read())
             self.assertTrue(os.access(dest, os.X_OK))
-            self.assertEqual(open(dest, encoding="utf-8").read(), share.script_text())
+            with open(dest, encoding="utf-8") as f:
+                self.assertEqual(f.read(), share.script_text())
             # second install: identical file, no new backup
             dest2, backup2 = share.install(dest_dir)
             self.assertIsNone(backup2)

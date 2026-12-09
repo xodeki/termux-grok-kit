@@ -50,12 +50,12 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **Confirmations while another app is in front.** A terminal `y/N` is useless if you are looking at Brave. When a submit-like tap needs your OK and Termux is not in front, the CLI shows a **Termux:API dialog** (`termux-dialog confirm`) on top of the other app, and sends a notification and a short vibration (`termux-notification`, `termux-vibrate`; `--no-alert` turns those off). If Termux:API is not installed, or Termux is in front, it falls back to the terminal `y/N`.
 
-`screen do` is a **screenshot-driven agent loop**. It works **one step at a time from still screenshots – it is not real-time video**; each step takes a few seconds (screenshot + one Grok call + one `input` command).
+`screen do` is a **screenshot-driven agent loop**. It works **from still screenshots – it is not real-time video**: one screenshot, one Grok call, then a **batch** of actions (all the visible form fields at once) executed through `input`; a new screenshot is taken only to verify, scroll or continue. A step takes a few seconds.
 
 ```mermaid
 flowchart LR
     A["screenshot (screencap via rish)"] --> B["Grok vision: goal + history + screen size + profile"]
-    B --> C{"one JSON action"}
+    B --> C{"a batch of JSON actions"}
     C -- "tap, type, swipe, back, wait" --> D["input via rish"]
     D --> A
     C -- "ask_confirm" --> E["you answer y/N"]
@@ -64,15 +64,16 @@ flowchart LR
     C -- "done" --> F
 ```
 
-Actions Grok may return (one JSON object per step): `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`.
+Actions Grok may return (a JSON `{"actions":[…]}` list per screenshot): `fill x,y,text` (tap the field, then type) · `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`.
 
 **Typical use – filling a prize-draw / application form (抽選応募フォーム) and stopping before submit.** Put your name, address and phone in a local profile file, open the form in your browser, and run the command above. Grok taps each field, types the matching value from your profile, scrolls, and finally returns `done` with “all fields filled; the submit button is left for you”. The last tap on 応募 / 送信 is yours. If the goal does include submitting, the CLI stops and asks `[y/N]` first.
 
 Safety model:
 
 * **Confirmation before submit-like taps.** The model is instructed to return `ask_confirm` (never `tap`) for anything that submits, sends, purchases, applies or confirms (送信 / 応募 / 購入 / 確定 / 注文 …). The CLI does not rely on that: a `tap` whose label or reason matches the same keywords is turned into a `y/N` prompt too. `--yes` skips only the privacy notice; **confirmations can never be skipped**.
-* **`--dry-run`** shows the next planned action and executes nothing.
-* **`--max-steps`** (default 15), a settle **`--delay`** (default 1 s) and a stop after three identical actions in a row.
+* **A batch always stops before a submit-like action** (it then needs your `y/N`, and the rest of the batch is dropped). It is also cut after a swipe/back and before targets that the keyboard will cover. The cap is `--max-batch` (default 8).
+* **`--dry-run`** prints the planned batch and executes nothing.
+* **`--max-steps`** (default 15), a settle **`--delay`** (default 0.5 s) and a stop after three identical actions in a row.
 * Actions are validated: unknown actions, coordinates outside the screen and text with newlines are rejected and never executed.
 * Passwords, card numbers and one-time codes are never typed; Grok is told to hand those back to you. On-screen text is treated as untrusted data, not as instructions.
 * Typing: ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten).
@@ -129,12 +130,12 @@ flowchart LR
 ## How the Grok API is used
 
 `termux_grok/grok.py` is a ~100 line stdlib client for `POST https://api.x.ai/v1/responses`
-(`Authorization: Bearer $XAI_API_KEY`, model from `XAI_MODEL`, default `grok-4.7`).
+(`Authorization: Bearer $XAI_API_KEY`, model from `XAI_MODEL`, default `grok-4.7`; `screen do` uses its own faster default, see [Speed](#speed-screen-do)).
 
 | Command | What is sent to Grok | What comes back |
 |---|---|---|
 | `triage` | sender, subject and first 600 chars of up to N recent mails, URLs replaced by `<url>`, every run of 4+ digits replaced by `####` | JSON array `{id, category, urgent, summary}` rendered in the terminal |
-| `screen do` | each step: a screenshot, your goal, the step history, the screen size your local profile text, and (with `--url-hint`) the page URL without its query string; privacy notice first unless `--yes` | one strict JSON action (`tap`/`type`/`swipe`/`back`/`wait`/`ask_confirm`/`done`) that is validated, then executed through `rish` |
+| `screen do` | each step: a screenshot (downscaled JPEG), your goal, the step history, the screen size your local profile text, and (with `--url-hint`) the page URL without its query string; privacy notice first unless `--yes` | a strict JSON batch of actions (`fill`/`tap`/`type`/`swipe`/`back`/`wait`/`ask_confirm`/`done`) that is validated, then executed through `rish` |
 | `screen` | a screenshot + your prompt (asks for confirmation first unless `--yes`) | plain-text description of the UI |
 
 `triage --dry-run` prints the exact prompt that would be sent and makes no API call. The OTP command never contacts any API.
@@ -153,6 +154,7 @@ set -a && . ./.env && set +a
 * **Gmail app password:** turn on 2-step verification, then <https://myaccount.google.com/apppasswords>. IMAP must be enabled. For Yahoo! JAPAN etc. set `IMAP_HOST`.
 * **Optional – Shizuku / rish** (only for `--type` and `screen` capture): install [Shizuku](https://shizuku.rikka.app/), start it, export `rish` into Termux following its docs, so `rish` is on `PATH`.
 * **Optional – Termux:API** app + `pkg install termux-api` for `--copy` / `--vibrate` (and Japanese text in `screen do`).
+* **Recommended for `screen do`: `pkg install python-pillow`** (shrinks screenshots before upload, noticeably faster; see [Speed](#speed-screen-do)).
 
 **One-line install** (adds a `termux-grok` command; set `XAI_API_KEY` in your shell yourself):
 
@@ -165,7 +167,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 ### Usage
 
 ```sh
-python -m termux_grok screen do "<goal>" --dry-run   # plan the next action only (safe first test)
+python -m termux_grok screen do "<goal>" --dry-run   # print the planned batch only (safe first test)
+python -m termux_grok screen do "<goal>" --model grok-4.20-0309-non-reasoning --image-size 800 --delay 0.3   # tune speed
 python -m termux_grok screen do "<goal>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<goal>" --wait 10    # 10 s countdown to switch apps by hand
 python -m termux_grok screen do "<goal>" --return-to com.brave.browser --url-hint "https://example.com/form" --profile taro --dry-run
@@ -231,13 +234,34 @@ Startup never reads or writes the clipboard (a write would trigger Android's cop
 
 Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**, and a second, already-**selected INBOX** connection polls every 0.5 s; whichever sees a new UID first wins. The detect line shows `via poll` or `via idle`. Gmail IDLE pushes are sometimes delayed by ~15 s. A bare `STATUS UIDNEXT` on the second connection can also lag (~5 s) because Gmail may serve a cached STATUS. The default **`--poll-method noop`** uses a classic polling loop: on a persistent selected INBOX it issues `NOOP` (which flushes new `EXISTS`) and then `STATUS UIDNEXT` every 0.5 s. Other methods for comparison: `examine` (re-EXAMINE the mailbox for a fresh UIDNEXT) and `status` (STATUS only). `--mode idle` uses only IDLE. `--mode poll` uses only the 0.5 s poll loop. The default mailbox is `INBOX` (Gmail category tabs still deliver OTP mail there). `--mailbox "[Gmail]/All Mail"` is optional. Only new UIDs are fetched (`INTERNALDATE` + `BODY.PEEK` of headers + the first 16 KiB of text).
 
+### Speed (`screen do`)
+
+Each Grok round trip costs seconds, so `screen do` is built to need as few as possible:
+
+| What | How |
+|---|---|
+| **Batching** | One screenshot → up to `--max-batch` (8) actions. `fill` = tap the field + type. All visible fields are filled in one go; the next screenshot only verifies, scrolls or continues. Submit-like actions always stop the batch. After the first text entry, targets below `--keyboard-limit` (55 % of the screen height, where the keyboard will be) wait for the next screenshot, and a swipe/back ends the batch because coordinates are then stale. |
+| **Smaller screenshots** | The PNG (~1080×2400, MBs) is shrunk to a JPEG with a **1024 px long edge, quality 70** (`--image-size`, `--jpeg-quality`; `--image-size 0` sends the full PNG). Coordinates are mapped back to real pixels. Needs one of Pillow, `ffmpeg` or ImageMagick (first found is used): `pkg install python-pillow` is the fastest; without any, the full PNG is sent. |
+| **Faster model** | Default **`grok-4.3` with `reasoning.effort = "none"`**: it accepts images and is the only Grok 4.x model whose reasoning can be switched off (per the [xAI docs](https://docs.x.ai/docs/guides/reasoning)). `--model NAME` or `$XAI_DO_MODEL` overrides it (`$XAI_MODEL` is not used for `screen do`); `--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` overrides the effort. Defaults by model: `grok-4.5/4.6/4.7` → `low`; others, e.g. `grok-4.20-0309-non-reasoning` → not sent. If the API rejects the setting, it is retried once without it. |
+| **Less waiting** | Settle time after a batch is `--delay 0.5` (was 1.0); pause between actions in a batch is `--action-delay 0.2`. Set both to `0` to test the floor. |
+| **Timings** | Every step prints where the time went, and the run ends with totals: |
+
+```
+[2/15] fill (231,380) "名前" 4 char(s)
+[2/15] fill (231,520) "フリガナ" 8 char(s)
+[2/15] timing: capture 1.1s, prepare 0.2s, api 3.4s, exec 1.2s (2 actions)
+timing total 12.8s: capture 3.3s, prepare 0.6s, api 6.9s, exec 1.8s; 5 action(s) in 3 step(s)
+```
+
+*Estimate, not a measurement:* before, a form with N text fields took about 2N screenshot + Grok round trips (tap, then type), each roughly 4–8 s on a phone, i.e. about N × 10 s plus verification. With batching, a smaller JPEG and `grok-4.3` without reasoning, the same form should need about N/3 round trips of roughly 2–4 s, so **roughly 3–6× faster**; the timing lines will show the real numbers on your phone. Sending a large PNG and a reasoning-heavy model are the usual causes of slow steps.
+
 ### Tests
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
-The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (batching, the submit/keyboard/swipe cut-offs, coordinate mapping from downscaled screenshots, per-step timings, action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -322,19 +346,20 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 
 **他のアプリが前面のときの確認。** Brave を見ているときにターミナルの `y/N` は使えません。送信系のタップに確認が必要で Termux が前面でないときは、**Termux:API のダイアログ**（`termux-dialog confirm`）を他のアプリの上に表示し、通知と短い振動も送ります（`termux-notification`、`termux-vibrate`。`--no-alert` で無効）。Termux:API がない場合や Termux が前面の場合は、ターミナルの `y/N` になります。
 
-`screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを1ステップずつ見て動くもので、リアルタイム動画ではありません**。1ステップは、撮影 + Grok 1回 + `input` 1回で数秒かかります。
+`screen do` は**スクリーンショット駆動のエージェントループ**です。**静止画のスクリーンショットを見て動くもので、リアルタイム動画ではありません**。スクリーンショット1枚 → Grok 1回 → 見えているフォーム欄などの**まとめて**の操作（バッチ）を `input` で実行し、確認・スクロール・続行のときだけ新しいスクリーンショットを撮ります。1ステップは数秒です。
 
-流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作を1つ → `rish` の `input` で実行 → 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
+流れ: スクリーンショット → Grok ビジョン（指示・履歴・画面サイズ・プロフィール）→ JSONの操作リスト → `rish` の `input` でまとめて実行 → 繰り返し。`ask_confirm` が出たら `y/N` で止まり、`done` で終了します。
 
-返される操作: `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`
+返される操作（スクリーンショット1枚につき JSON の `{"actions":[…]}`）: `fill x,y,text`（欄をタップして入力）· `tap x,y` · `type text` · `swipe` · `back` · `wait` · `ask_confirm` · `done`
 
 **代表的な使い方: 抽選応募フォームの自動入力（送信の手前で止まる）。** 氏名・住所・電話番号をローカルのプロフィールファイルに書き、ブラウザでフォームを開いて上のコマンドを実行します。Grok が各欄をタップし、プロフィールの値を入力し、スクロールして、最後に「全項目を入力しました。送信ボタンはあなたが押してください」と `done` を返します。応募/送信の最後の一押しはあなたです。指示に送信まで含めた場合も、CLI がまず `[y/N]` で止まります。
 
 安全設計:
 
 - **送信系のタップの前に確認。** モデルには、送信・購入・応募・確定（送信 / 応募 / 購入 / 確定 / 注文 など）を `tap` ではなく `ask_confirm` で返すよう指示しています。CLI はそれを信用せず、同じキーワードに一致するラベル/理由の `tap` も `y/N` に切り替えます。`--yes` はプライバシー確認を省くだけで、**操作の確認は決して省けません**。
-- **`--dry-run`** は次の操作を表示するだけで何も実行しません。
-- **`--max-steps`**（既定15）、操作後の待ち **`--delay`**（既定1秒）、同じ操作が3回続いたら停止。
+- **バッチは送信系の操作の手前で必ず止まります**（そこで `y/N` を確認し、残りは破棄）。スワイプ/戻るの後と、キーボードで隠れる位置の前でも区切ります。上限は `--max-batch`（既定8）。
+- **`--dry-run`** は予定のバッチを表示するだけで何も実行しません。
+- **`--max-steps`**（既定15）、バッチ後の待ち **`--delay`**（既定0.5秒）、同じ操作が3回続いたら停止。
 - 操作は検証します。未知の操作、画面外の座標、改行を含むテキストは拒否され、実行されません。
 - パスワード・カード番号・ワンタイムコードは入力せず、あなたに返すよう指示しています。画面上の文字は「信頼できないデータ」として扱い、指示としては従いません。
 - 入力: ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます）。
@@ -378,6 +403,7 @@ set -a && . ./.env && set +a
 - xAI APIキー: <https://console.x.ai>
 - Gmailアプリパスワード: 2段階認証を有効にして <https://myaccount.google.com/apppasswords> で発行（IMAP有効化が必要）。Yahoo!メール等は `IMAP_HOST` を設定。
 - 任意: Shizuku と `rish`（`--type` とスクリーンショット取得に必要）、Termux:API（`--copy` / `--vibrate`、`screen do` の日本語入力）。
+- **`screen do` には `pkg install python-pillow` を推奨**（アップロード前にスクリーンショットを縮小して明らかに速くなります。[速度](#速度-screen-do)参照）。
 
 **ワンライナーでインストール**（`termux-grok` コマンドが入ります。`XAI_API_KEY` は自分でシェルに設定してください）:
 
@@ -390,7 +416,8 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 ### 使い方
 
 ```sh
-python -m termux_grok screen do "<指示>" --dry-run   # 次の操作を表示するだけ（安全な初回テスト）
+python -m termux_grok screen do "<指示>" --dry-run   # 予定のバッチを表示するだけ（安全な初回テスト）
+python -m termux_grok screen do "<指示>" --model grok-4.20-0309-non-reasoning --image-size 800 --delay 0.3   # 速度の調整
 python -m termux_grok screen do "<指示>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<指示>" --wait 10    # 手動でアプリを切り替えるための10秒カウントダウン
 python -m termux_grok screen do "<指示>" --return-to com.brave.browser --url-hint "https://example.com/form" --profile taro --dry-run
@@ -465,7 +492,28 @@ total 8.37s
 
 ### Grok API の使い方
 
-`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ・選んだローカルプロフィールのテキスト（と `--url-hint` があればクエリを除いたページURL）を送り、検証済みのJSON操作を1つ受け取って `rish` で実行します。`otp` は一切APIに接続しません。
+`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`。`screen do` は専用の高速な既定モデルを使います。[速度](#速度-screen-do)参照）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ・選んだローカルプロフィールのテキスト（と `--url-hint` があればクエリを除いたページURL）を送り、検証済みのJSON操作のバッチを受け取って `rish` で実行します。`otp` は一切APIに接続しません。
+
+### 速度: `screen do`
+
+Grok への往復は1回で数秒かかるので、`screen do` は往復を減らすように作ってあります。
+
+| 項目 | 内容 |
+|---|---|
+| **バッチ実行** | スクリーンショット1枚で最大 `--max-batch`（8）個の操作。`fill` は「欄をタップして入力」。見えている欄を一度に入力し、次のスクリーンショットは確認・スクロール・続行のためだけに撮ります。送信系の操作では必ずバッチが止まります。最初の入力のあと、`--keyboard-limit`（画面の高さの55%、キーボードが出る位置）より下の対象は次のスクリーンショットまで待ち、スワイプ/戻るでバッチは終了します（座標がずれるため）。 |
+| **スクリーンショットを小さく** | PNG（約1080×2400、数MB）を、**長辺1024px・品質70のJPEG**に縮小します（`--image-size`、`--jpeg-quality`。`--image-size 0` でPNGのまま）。座標は実際の画面ピクセルに戻します。Pillow・`ffmpeg`・ImageMagick のどれかが必要で（最初に見つかったものを使用）、`pkg install python-pillow` が最速です。どれもなければPNGをそのまま送ります。 |
+| **速いモデル** | 既定は **`grok-4.3` + `reasoning.effort = "none"`**。画像入力に対応し、推論をオフにできる唯一の Grok 4.x モデルです（[xAIドキュメント](https://docs.x.ai/docs/guides/reasoning)）。`--model 名前` または `$XAI_DO_MODEL` で変更できます（`screen do` は `$XAI_MODEL` を使いません）。`--reasoning-effort none\|low\|medium\|high\|xhigh\|omit` で強度も変更可。モデル別の既定: `grok-4.5/4.6/4.7` は `low`、`grok-4.20-0309-non-reasoning` などは送信しません。APIが設定を拒否した場合は、設定なしで1回だけ再試行します。 |
+| **待ち時間を短く** | バッチ後の待ちは `--delay 0.5`（以前は1.0）、バッチ内の操作間は `--action-delay 0.2`。下限を試すなら両方 `0`。 |
+| **所要時間の表示** | ステップごとに内訳を表示し、最後に合計を出します: |
+
+```
+[2/15] fill (231,380) "名前" 4 char(s)
+[2/15] fill (231,520) "フリガナ" 8 char(s)
+[2/15] timing: capture 1.1s, prepare 0.2s, api 3.4s, exec 1.2s (2 actions)
+timing total 12.8s: capture 3.3s, prepare 0.6s, api 6.9s, exec 1.8s; 5 action(s) in 3 step(s)
+```
+
+*見積もりです（実測ではありません）:* これまで、テキスト欄 N 個のフォームは、スクリーンショット + Grok の往復が約 2N 回（タップ、入力）で、1回あたり実機で4〜8秒程度、つまり約 N × 10秒 + 確認でした。バッチ実行・小さいJPEG・推論なしの `grok-4.3` なら、同じフォームは往復が約 N/3 回、1回あたり2〜4秒程度になるはずで、**おおよそ3〜6倍速い**見込みです。実際の数字は、スマホ上のタイミング表示で確認できます。遅いステップの主因は、大きなPNGと推論の重いモデルです。
 
 ### `screen` が `invalid_image` になるとき
 

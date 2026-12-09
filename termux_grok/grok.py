@@ -17,6 +17,26 @@ import urllib.request
 
 DEFAULT_BASE_URL = "https://api.x.ai"
 DEFAULT_MODEL = "grok-4.7"  # override with XAI_MODEL; see https://docs.x.ai/docs/models
+# `screen do` runs many small vision calls, so it defaults to a faster model:
+# grok-4.3 accepts images and is the only Grok 4.x model whose reasoning can be
+# switched off (reasoning.effort = "none"). Override with --model or XAI_DO_MODEL.
+# (XAI_MODEL is deliberately not used here: it usually holds the slower default.)
+DO_DEFAULT_MODEL = "grok-4.3"
+
+
+def default_reasoning_effort(model: str) -> str | None:
+    """Lowest sensible reasoning effort for a model, or None to send nothing.
+
+    * grok-4.3: "none" (reasoning off; docs: the only model that accepts it)
+    * grok-4.5 / 4.6 / 4.7: "low" (reasoning cannot be disabled)
+    * everything else (e.g. grok-4.20 non-reasoning): nothing, the API would reject it
+    """
+    m = (model or "").lower()
+    if m.startswith("grok-4.3"):
+        return "none"
+    if m.startswith(("grok-4.5", "grok-4.6", "grok-4.7")):
+        return "low"
+    return None
 
 
 class GrokError(RuntimeError):
@@ -37,7 +57,8 @@ class GrokClient:
     # -- request building -------------------------------------------------
     def build_payload(self, prompt: str, instructions: str | None = None,
                       images: list[bytes] | None = None, image_mime: str = "image/png",
-                      max_output_tokens: int | None = 1024) -> dict:
+                      max_output_tokens: int | None = 1024,
+                      reasoning_effort: str | None = None) -> dict:
         content: list[dict] = [{"type": "input_text", "text": prompt}]
         for img in images or []:
             b64 = base64.b64encode(img).decode()
@@ -50,6 +71,8 @@ class GrokClient:
             payload["instructions"] = instructions
         if max_output_tokens:
             payload["max_output_tokens"] = max_output_tokens
+        if reasoning_effort:
+            payload["reasoning"] = {"effort": reasoning_effort}
         return payload
 
     # -- transport ----------------------------------------------------------
@@ -92,7 +115,15 @@ class GrokClient:
         return "".join(parts)
 
     def ask(self, prompt: str, **kw) -> str:
-        return self.extract_text(self._post(self.build_payload(prompt, **kw)))
+        try:
+            return self.extract_text(self._post(self.build_payload(prompt, **kw)))
+        except GrokError as e:
+            # A model that rejects the reasoning setting: retry once without it.
+            msg = str(e).lower()
+            if kw.get("reasoning_effort") and "http 400" in msg and "reasoning" in msg:
+                kw = dict(kw, reasoning_effort=None)
+                return self.extract_text(self._post(self.build_payload(prompt, **kw)))
+            raise
 
 
 def parse_json_reply(text: str):

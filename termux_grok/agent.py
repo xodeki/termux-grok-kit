@@ -37,20 +37,23 @@ import struct
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from .grok import parse_json_reply
 
 DEFAULT_MAX_STEPS = 15
-DEFAULT_DELAY = 1.0
+DEFAULT_DELAY = 0.5          # settle time after a batch, before the next screenshot
+DEFAULT_ACTION_DELAY = 0.2   # pause between actions inside one batch (and between tap and type in fill)
+DEFAULT_MAX_BATCH = 8        # cap on actions per screenshot
+DEFAULT_KEYBOARD_LIMIT = 0.55  # after typing, targets below this fraction of the screen height wait for a new screenshot
 DEFAULT_PROFILE = "~/.config/termux-grok/profile"
 MAX_PROFILE_CHARS = 4000
 MAX_TEXT_CHARS = 500
 MAX_HISTORY = 12
 KEYCODE_PASTE = 279
 
-ACTIONS = ("tap", "type", "swipe", "back", "wait", "done", "ask_confirm")
+ACTIONS = ("tap", "fill", "type", "swipe", "back", "wait", "done", "ask_confirm")
 
 # Anything that looks like it submits / sends / buys / applies / confirms / deletes.
 RISKY_RE = re.compile(
@@ -60,11 +63,22 @@ RISKY_RE = re.compile(
     re.I,
 )
 
+# A text-entry `fill` is only treated as submit-like on these (narrower: "Confirm email" is a field).
+RISKY_FILL_RE = re.compile(
+    r"submit|send|purchase|buy|order|pay\b|payment|checkout|apply|delete|"
+    r"送信|応募|購入|確定|注文|申し込|申込|支払|決済|削除|投稿",
+    re.I,
+)
+
 INSTRUCTIONS = """\
-You operate an Android phone for the user, one step at a time, by looking at a screenshot.
+You operate an Android phone for the user by looking at a screenshot.
 Reply with EXACTLY ONE JSON object and nothing else (no prose, no code fences).
+To be fast, return SEVERAL actions for the current screenshot in one reply:
+
+  {"actions":[ <action>, <action>, ... ]}
 
 Allowed actions (coordinates are integer pixels of the screenshot, origin top-left):
+  {"action":"fill","x":int,"y":int,"text":"value","label":"field name","reason":"short"}   tap the field, then type
   {"action":"tap","x":int,"y":int,"label":"visible text of the target","reason":"short"}
   {"action":"type","text":"text for the currently focused field","reason":"short"}
   {"action":"swipe","x1":int,"y1":int,"x2":int,"y2":int,"duration_ms":300,"reason":"short"}
@@ -73,11 +87,25 @@ Allowed actions (coordinates are integer pixels of the screenshot, origin top-le
   {"action":"ask_confirm","x":int,"y":int,"label":"visible text of the button","reason":"why this needs the user's OK"}
   {"action":"done","success":true|false,"message":"what was achieved, or what the user must do"}
 
+Batching rules:
+- Use "fill" for every visible text field instead of separate tap + type. Put all the fields
+  you can see (at most MAX ACTIONS PER REPLY, given with each request) into one reply, top to bottom.
+- All coordinates refer to THIS screenshot. Once you type, the on-screen keyboard covers the
+  lower part of the screen, so only include fields in the upper ~55% of the screen after the
+  first fill; the rest is handled after the next screenshot. Anything below is ignored anyway.
+- End the batch right before anything that changes the layout (opening a menu or dialog,
+  scrolling, going back) and put that last. After a swipe or back, the rest is dropped.
+- A batch stops before any submit-like button (see SAFETY). Put at most one such
+  ask_confirm at the very end.
+- "done" may only be the last action. Prefer returning it in its own reply, after a new
+  screenshot shows the fields filled (that screenshot is your verification).
+  A single action object (no "actions" list) is also accepted.
+
 Rules:
-- To type into a field, first tap it (one action), then type (next action).
+- To type into a field use "fill" (or tap it, then type).
 - SAFETY: before any tap that submits, sends, purchases, applies (応募), orders (注文),
   buys (購入), confirms (確定), pays, registers or deletes, you MUST return ask_confirm
-  with that button's x,y and label instead of tap. Never tap such a button directly.
+  with that button's x,y and label instead of tap or fill. Never tap such a button directly.
 - Never enter passwords, card numbers, security codes or one-time codes. If one is
   required, return done with success=false and tell the user to enter it.
 - Use values from the USER PROFILE only to fill matching form fields. Do not invent data.
@@ -117,6 +145,11 @@ class Action:
             what = f"{self.kind} ({self.x},{self.y})"
             if self.label:
                 what += f" \"{self.label}\""
+        elif self.kind == "fill":
+            what = f"fill ({self.x},{self.y})"
+            if self.label:
+                what += f" \"{self.label}\""
+            what += f" {len(self.text)} char(s)"
         elif self.kind == "type":
             what = f"type {len(self.text)} char(s)"
         elif self.kind == "swipe":
@@ -139,6 +172,7 @@ class AgentResult:
     steps: int
     message: str = ""
     history: list[str] = field(default_factory=list)
+    timings: dict = field(default_factory=dict)  # seconds: capture / prepare / api / exec / total, plus actions
 
     @property
     def ok(self) -> bool:
@@ -167,35 +201,40 @@ def _int(d: dict, key: str, lo: int, hi: int) -> int:
     return v
 
 
-def parse_action(text: str, width: int, height: int) -> Action:
-    """Parse and validate the model reply. Raises ActionError."""
-    try:
-        d = parse_json_reply(text)
-    except Exception as e:
-        raise ActionError(f"reply is not valid JSON ({e})") from None
+def _parse_text(d: dict, key: str = "text") -> str:
+    t = d.get(key)
+    if not isinstance(t, str) or not t:
+        raise ActionError(f"'{key}' must be a non-empty string")
+    if "\n" in t or "\r" in t:
+        raise ActionError(f"'{key}' must not contain a newline (tap the button instead)")
+    if len(t) > MAX_TEXT_CHARS:
+        raise ActionError(f"'{key}' is longer than {MAX_TEXT_CHARS} characters")
+    return t
+
+
+def _parse_one(d, width: int, height: int) -> Action:
     if not isinstance(d, dict):
-        raise ActionError("reply must be one JSON object")
-    kind = str(d.get("action", "")).strip().lower()
+        raise ActionError("each action must be a JSON object")
+    raw_kind = d.get("action")
+    if raw_kind is None and isinstance(d.get("type"), str):
+        raw_kind = d.get("type")  # {"type":"fill", ...} spelling
+    kind = str(raw_kind or "").strip().lower()
     if kind not in ACTIONS:
         raise ActionError(f"unknown action {kind!r}; use one of {', '.join(ACTIONS)}")
     a = Action(kind=kind, label=str(d.get("label") or "")[:100], reason=str(d.get("reason") or "")[:200])
     mx, my = max(width - 1, 0), max(height - 1, 0)
     if kind in ("tap", "ask_confirm"):
         a.x, a.y = _int(d, "x", 0, mx), _int(d, "y", 0, my)
+    elif kind == "fill":
+        a.x, a.y = _int(d, "x", 0, mx), _int(d, "y", 0, my)
+        a.text = _parse_text(d)
     elif kind == "swipe":
         a.x, a.y = _int(d, "x1", 0, mx), _int(d, "y1", 0, my)
         a.x2, a.y2 = _int(d, "x2", 0, mx), _int(d, "y2", 0, my)
         dur = d.get("duration_ms", 300)
         a.duration_ms = int(min(max(dur if isinstance(dur, (int, float)) and not isinstance(dur, bool) else 300, 100), 2000))
     elif kind == "type":
-        t = d.get("text")
-        if not isinstance(t, str) or not t:
-            raise ActionError("'text' must be a non-empty string")
-        if "\n" in t or "\r" in t:
-            raise ActionError("'text' must not contain a newline (tap the button instead)")
-        if len(t) > MAX_TEXT_CHARS:
-            raise ActionError(f"'text' is longer than {MAX_TEXT_CHARS} characters")
-        a.text = t
+        a.text = _parse_text(d)
     elif kind == "wait":
         s = d.get("seconds", 1)
         a.seconds = float(min(max(s if isinstance(s, (int, float)) and not isinstance(s, bool) else 1, 0), 10))
@@ -205,13 +244,53 @@ def parse_action(text: str, width: int, height: int) -> Action:
     return a
 
 
+def parse_action(text: str, width: int, height: int) -> Action:
+    """Parse and validate ONE action object. Raises ActionError."""
+    try:
+        d = parse_json_reply(text)
+    except Exception as e:
+        raise ActionError(f"reply is not valid JSON ({e})") from None
+    if not isinstance(d, dict):
+        raise ActionError("reply must be one JSON object")
+    return _parse_one(d, width, height)
+
+
+def parse_actions(text: str, width: int, height: int, max_batch: int = DEFAULT_MAX_BATCH) -> list[Action]:
+    """Parse a reply into a validated batch: {"actions":[...]}, a bare list, or one action.
+
+    The whole reply is rejected if any action is invalid (nothing is half-executed).
+    A batch longer than max_batch is cut to max_batch. `done` must be last.
+    """
+    try:
+        d = parse_json_reply(text)
+    except Exception as e:
+        raise ActionError(f"reply is not valid JSON ({e})") from None
+    if isinstance(d, dict) and "actions" in d:
+        items = d["actions"]
+    elif isinstance(d, list):
+        items = d
+    elif isinstance(d, dict):
+        items = [d]
+    else:
+        raise ActionError("reply must be one JSON object")
+    if not isinstance(items, list) or not items:
+        raise ActionError("'actions' must be a non-empty list")
+    actions = [_parse_one(it, width, height) for it in items]
+    for i, a in enumerate(actions[:-1]):
+        if a.kind == "done":
+            raise ActionError("'done' must be the last action in the list")
+    return actions[:max(1, max_batch)]
+
+
 def is_risky(action: Action) -> bool:
-    """True when a tap looks like it submits/sends/buys/applies (label or reason)."""
+    """True when an action looks like it submits/sends/buys/applies (label or reason)."""
     if action.kind == "ask_confirm":
         return True
-    if action.kind != "tap":
-        return False
-    return bool(RISKY_RE.search(f"{action.label} {action.reason}"))
+    if action.kind == "tap":
+        return bool(RISKY_RE.search(f"{action.label} {action.reason}"))
+    if action.kind == "fill":
+        return bool(RISKY_FILL_RE.search(action.label))
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -252,11 +331,12 @@ def load_profile(path: str | None) -> str | None:
 def build_prompt(goal: str, width: int, height: int, step: int, max_steps: int,
                  history: list[str], profile: str | None, dry_run: bool = False,
                  feedback: str | None = None, foreground: str | None = None,
-                 url_hint: str | None = None) -> str:
+                 url_hint: str | None = None, max_batch: int = DEFAULT_MAX_BATCH) -> str:
     parts = [
         f"GOAL: {goal}",
-        f"SCREEN SIZE: {width}x{height} pixels (x 0..{width - 1}, y 0..{height - 1})",
+        f"SCREENSHOT SIZE: {width}x{height} pixels (x 0..{width - 1}, y 0..{height - 1}); use these coordinates",
         f"STEP: {step} of at most {max_steps}",
+        f"MAX ACTIONS PER REPLY: {max_batch}",
     ]
     if foreground:
         parts.append(f"FOREGROUND APP (from the system): {foreground}")
@@ -348,6 +428,22 @@ def tty_confirm(question: str) -> bool:
         return False
 
 
+def scale_action(a: Action, prep) -> Action:
+    """Map coordinates from the (possibly downscaled) screenshot back to real screen pixels."""
+    if prep is None or not prep.scaled:
+        return a
+    sx, sy = prep.real_w / prep.sent_w, prep.real_h / prep.sent_h
+    cx = lambda v: None if v is None else min(max(int(round(v * sx)), 0), prep.real_w - 1)
+    cy = lambda v: None if v is None else min(max(int(round(v * sy)), 0), prep.real_h - 1)
+    return replace(a, x=cx(a.x), y=cy(a.y), x2=cx(a.x2), y2=cy(a.y2))
+
+
+def _plain_prepared(png: bytes):
+    from .imaging import Prepared
+    w, h = png_size(png)
+    return Prepared(png, "image/png", w, h, w, h, "png")
+
+
 def run_agent(
     goal: str,
     *,
@@ -358,96 +454,189 @@ def run_agent(
     max_steps: int = DEFAULT_MAX_STEPS,
     dry_run: bool = False,
     delay: float = DEFAULT_DELAY,
+    action_delay: float = DEFAULT_ACTION_DELAY,
+    max_batch: int = DEFAULT_MAX_BATCH,
+    keyboard_limit: float = DEFAULT_KEYBOARD_LIMIT,
     confirm: Callable[[str], bool] = tty_confirm,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
     foreground: Callable[[], str | None] | None = None,
     url_hint: str | None = None,
+    prepare: Callable[[bytes], object] | None = None,
+    ask_kwargs: dict | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> AgentResult:
-    """Run the screenshot -> Grok -> action loop. Never raises on bad model output.
+    """Run the screenshot -> Grok -> batch of actions loop. Never raises on bad model output.
 
-    `foreground` (optional) returns the package of the app in front. If it is
-    Termux, a model answer of "done" is not trusted and is turned into a wait.
+    Each screenshot yields up to `max_batch` actions that are executed in one go
+    (a new screenshot is taken only afterwards to verify, scroll or continue).
+    A batch is cut short:
+      * before any submit-like action (which then needs a y/N; the rest is dropped),
+      * after a swipe or back (the layout changed),
+      * before a target that the on-screen keyboard will cover (after the first text entry),
+      * at `done`.
+    `prepare` shrinks the screenshot (see imaging.Downscaler); coordinates are mapped back.
+    `foreground` returns the package in front; with Termux in front a model "done" is ignored.
+    Per-step timings (capture / prepare / api / exec) are logged and totalled in AgentResult.timings.
     """
     log = log or (lambda s: print(s, file=sys.stderr, flush=True))
     history: list[str] = []
     last_key: tuple | None = None
     repeats = 0
+    tot = {"capture": 0.0, "prepare": 0.0, "api": 0.0, "exec": 0.0, "actions": 0}
+    t_start = clock()
+
+    def finish(status: str, step: int, message: str = "") -> AgentResult:
+        tot["total"] = clock() - t_start
+        return AgentResult(status, step, message, history, dict(tot))
+
     for step in range(1, max_steps + 1):
+        tag = f"[{step}/{max_steps}]"
         termux_waits = 0
         while True:
+            t0 = clock()
             png = capture()
+            t1 = clock()
+            prep = prepare(png) if prepare else _plain_prepared(png)
+            t2 = clock()
+            tot["capture"] += t1 - t0
+            tot["prepare"] += t2 - t1
             fg = foreground() if foreground is not None else None
-            width, height = png_size(png)
-            action: Action | None = None
+            actions: list[Action] | None = None
             feedback = None
+            api_s = 0.0
             for attempt in range(2):
-                prompt = build_prompt(goal, width, height, step, max_steps, history, profile,
+                prompt = build_prompt(goal, prep.sent_w, prep.sent_h, step, max_steps, history, profile,
                                       dry_run=dry_run, feedback=feedback, foreground=fg,
-                                      url_hint=url_hint)
-                reply = client.ask(prompt, images=[png], instructions=INSTRUCTIONS, max_output_tokens=400)
+                                      url_hint=url_hint, max_batch=max_batch)
+                t3 = clock()
+                reply = client.ask(prompt, images=[prep.data], image_mime=prep.mime,
+                                   instructions=INSTRUCTIONS, max_output_tokens=900,
+                                   **(ask_kwargs or {}))
+                api_s += clock() - t3
                 try:
-                    action = parse_action(reply, width, height)
+                    actions = parse_actions(reply, prep.sent_w, prep.sent_h, max_batch)
                     break
                 except ActionError as e:
                     feedback = str(e)
-                    log(f"[{step}/{max_steps}] invalid reply from Grok: {e}")
-            if action is None:
-                return AgentResult("failed", step, "Grok did not return a valid action", history)
-            if action.kind == "done" and is_termux(fg):
+                    log(f"{tag} invalid reply from Grok: {e}")
+            tot["api"] += api_s
+            if actions is None:
+                return finish("failed", step, "Grok did not return a valid action")
+            if any(x.kind == "done" for x in actions) and is_termux(fg):
                 termux_waits += 1
-                log(f"[{step}/{max_steps}] warning: Termux is in the foreground ({fg}); "
+                log(f"{tag} warning: Termux is in the foreground ({fg}); "
                     "ignoring Grok's \"done\" because the screenshot shows the terminal, not the target app.")
                 if termux_waits > MAX_TERMUX_WAITS:
-                    return AgentResult(
-                        "failed", step,
-                        "Termux stayed in the foreground; switch to the target app "
-                        "(use --open URL or --wait N) and run again", history)
+                    return finish("failed", step,
+                                  "Termux stayed in the foreground; switch to the target app "
+                                  "(use --open URL or --wait N) and run again")
                 if dry_run:
-                    return AgentResult("dry_run", step, "dry run: Termux is in the foreground", history)
+                    return finish("dry_run", step, "dry run: Termux is in the foreground")
                 sleep(3.0)
                 continue
             break
 
-        tag = f"[{step}/{max_steps}]"
-        extra = f" — {action.reason}" if action.reason else ""
-        log(f"{tag} {action.describe()}{extra}")
+        actions = [scale_action(x, prep) for x in actions]
+        for x in actions:
+            extra = f" — {x.reason}" if x.reason else ""
+            log(f"{tag} {x.describe()}{extra}")
 
-        if action.kind == "done":
-            if action.message:
-                log(f"{tag} {action.message}")
-            return AgentResult("done" if action.success else "failed", step, action.message, history)
+        done = actions[-1] if actions[-1].kind == "done" else None
+        if done is not None and len(actions) == 1:
+            if done.message:
+                log(f"{tag} {done.message}")
+            log(_timing_line(tag, t1 - t0, t2 - t1, api_s, 0.0, 0))
+            return finish("done" if done.success else "failed", step, done.message)
 
-        key = action.key()
+        key = tuple(x.key() for x in actions)
         repeats = repeats + 1 if key == last_key else 1
         last_key = key
         if repeats >= 3:
-            return AgentResult("stuck", step, "the same action was returned 3 times in a row", history)
+            return finish("stuck", step, "the same action was returned 3 times in a row")
 
-        if is_risky(action):
+        # ---- execute the batch -------------------------------------------------
+        te0 = clock()
+        executed = 0
+        typed = False
+        last_kind = ""
+        final_done: Action | None = None
+        declined = False
+        for i, act in enumerate(actions):
+            if act.kind == "done":
+                final_done = act
+                break
+            if typed and act.y is not None and act.kind in ("tap", "fill", "swipe", "ask_confirm") \
+                    and act.y > keyboard_limit * (prep.real_h):
+                log(f"{tag} batch stopped: the next target is probably under the keyboard; "
+                    "taking a new screenshot first")
+                break
+            if is_risky(act):
+                if dry_run:
+                    log(f"{tag} dry-run: would ask you to confirm before this action")
+                    break
+                label = f' "{act.label}"' if act.label else ""
+                why = f" ({act.reason})" if act.reason else ""
+                verb = "Fill" if act.kind == "fill" else "Tap"
+                if not confirm(f"{verb}{label} at ({act.x},{act.y}){why}?"):
+                    history.append(f"step {step}: user DECLINED {act.describe()}")
+                    declined = True
+                    break
+                if act.kind == "ask_confirm":
+                    act = Action("tap", x=act.x, y=act.y, label=act.label, reason=act.reason)
+                _execute(act, executor, sleep, action_delay)
+                executed += 1
+                last_kind = act.kind
+                history.append(f"step {step}: {act.describe()}" + (f" — {act.reason}" if act.reason else ""))
+                if i < len(actions) - 1:
+                    log(f"{tag} confirmed action done; dropping the rest of the batch (the page has changed)")
+                break
             if dry_run:
-                log(f"{tag} dry-run: would ask you to confirm before this tap")
-            else:
-                label = f' "{action.label}"' if action.label else ""
-                why = f" ({action.reason})" if action.reason else ""
-                if not confirm(f"Tap{label} at ({action.x},{action.y}){why}?"):
-                    history.append(f"step {step}: user DECLINED {action.describe()}")
-                    return AgentResult("declined", step, "stopped before a confirmation-required tap", history)
-            action = Action("tap", x=action.x, y=action.y, label=action.label, reason=action.reason)
+                continue
+            _execute(act, executor, sleep, action_delay)
+            executed += 1
+            last_kind = act.kind
+            history.append(f"step {step}: {act.describe()}" + (f" — {act.reason}" if act.reason else ""))
+            if act.kind in ("fill", "type"):
+                typed = True
+            if act.kind in ("swipe", "back"):
+                if i < len(actions) - 1 and actions[i + 1].kind != "done":
+                    log(f"{tag} the screen changed ({act.kind}); dropping the rest of the batch")
+                break
+            if action_delay > 0 and i < len(actions) - 1 and actions[i + 1].kind != "done":
+                sleep(action_delay)
+        exec_s = clock() - te0
+        tot["exec"] += exec_s
+        tot["actions"] += executed
+        log(_timing_line(tag, t1 - t0, t2 - t1, api_s, exec_s, executed))
 
+        if declined:
+            return finish("declined", step, "stopped before a confirmation-required action")
         if dry_run:
-            return AgentResult("dry_run", step, "dry run: nothing was executed", history)
-
-        _execute(action, executor, sleep)
-        history.append(f"step {step}: {action.describe()}" + (f" — {action.reason}" if action.reason else ""))
-        if action.kind != "wait" and delay > 0:
+            return finish("dry_run", step, "dry run: nothing was executed")
+        if final_done is not None:
+            if final_done.message:
+                log(f"{tag} {final_done.message}")
+            return finish("done" if final_done.success else "failed", step, final_done.message)
+        if last_kind != "wait" and delay > 0 and executed:
             sleep(delay)
-    return AgentResult("max_steps", max_steps, f"reached --max-steps ({max_steps})", history)
+    return finish("max_steps", max_steps, f"reached --max-steps ({max_steps})")
 
 
-def _execute(action: Action, executor, sleep: Callable[[float], None]) -> None:
+def _timing_line(tag: str, capture_s: float, prepare_s: float, api_s: float, exec_s: float, n: int) -> str:
+    return (f"{tag} timing: capture {capture_s:.1f}s, prepare {prepare_s:.1f}s, api {api_s:.1f}s, "
+            f"exec {exec_s:.1f}s ({n} action{'s' if n != 1 else ''})")
+
+
+def _execute(action: Action, executor, sleep: Callable[[float], None],
+             action_delay: float = DEFAULT_ACTION_DELAY) -> None:
     if action.kind == "tap":
         executor.tap(action.x, action.y)
+    elif action.kind == "fill":
+        executor.tap(action.x, action.y)
+        if action_delay > 0:
+            sleep(action_delay)  # let the field take focus / the keyboard come up
+        executor.type_text(action.text)
     elif action.kind == "swipe":
         executor.swipe(action.x, action.y, action.x2, action.y2, action.duration_ms)
     elif action.kind == "type":

@@ -282,6 +282,12 @@ def cmd_screen_do(a) -> int:
     from .grok import GrokClient
     if a.max_steps < 1:
         raise SystemExit("--max-steps must be at least 1")
+    if a.max_batch < 1:
+        raise SystemExit("--max-batch must be at least 1")
+    if not 0.1 <= a.keyboard_limit <= 1.0:
+        raise SystemExit("--keyboard-limit must be between 0.1 and 1.0")
+    if a.image_size < 0 or not 1 <= a.jpeg_quality <= 100:
+        raise SystemExit("--image-size must be 0 or more and --jpeg-quality 1-100")
     if a.wait is not None and a.wait < 0:
         raise SystemExit("--wait must be 0 or more")
     if a.open:
@@ -314,11 +320,24 @@ def cmd_screen_do(a) -> int:
             return 1
     if not shizuku.available():
         raise RuntimeError("`rish` not found. screen do needs Shizuku + rish (see README).")
-    client = GrokClient()
+    from . import grok, imaging
+    model = a.model or os.environ.get("XAI_DO_MODEL") or grok.DO_DEFAULT_MODEL
+    if a.reasoning_effort == "omit":
+        effort = None
+    else:
+        effort = a.reasoning_effort or grok.default_reasoning_effort(model)
+    client = GrokClient(model=model)
+    ask_kwargs = {"reasoning_effort": effort} if effort else {}
+    prepare = imaging.Downscaler(a.image_size, a.jpeg_quality,
+                                 log=lambda s: print(s, file=sys.stderr)) if a.image_size > 0 else None
     print(
         f"goal: {a.goal}\n(max {a.max_steps} steps"
         f"{', DRY RUN' if a.dry_run else ''}"
-        f"{', profile loaded' if profile else ''}; Ctrl-C to stop)",
+        f"{', profile loaded' if profile else ''}; Ctrl-C to stop)\n"
+        f"model: {model}, reasoning: {effort or 'default'}; "
+        + (f"screenshots: JPEG q{a.jpeg_quality}, long edge {a.image_size}px"
+           if prepare else "screenshots: full PNG")
+        + f"; batch up to {a.max_batch} actions",
         file=sys.stderr,
     )
     if a.open:
@@ -337,12 +356,21 @@ def cmd_screen_do(a) -> int:
         res = agent.run_agent(
             a.goal, client=client, capture=shizuku.screencap_png, executor=executor,
             profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
+            action_delay=a.action_delay, max_batch=a.max_batch, keyboard_limit=a.keyboard_limit,
+            prepare=prepare, ask_kwargs=ask_kwargs,
             foreground=agent.foreground_app, url_hint=url_hint,
             confirm=(lambda q: agent.smart_confirm(q, notify=not a.no_alert)),
         )
     finally:
         if executor is not None:
             executor.close()
+    t = res.timings
+    if t:
+        print(f"timing total {t.get('total', 0):.1f}s: capture {t.get('capture', 0):.1f}s, "
+              f"prepare {t.get('prepare', 0):.1f}s, api {t.get('api', 0):.1f}s, exec {t.get('exec', 0):.1f}s; "
+              f"{t.get('actions', 0)} action(s) in {res.steps} step(s)", file=sys.stderr)
+    if prepare is not None and prepare.method_name != "png":
+        print(f"screenshots downscaled with {prepare.method_name}", file=sys.stderr)
     print(f"result: {res.status} after {res.steps} step(s)", file=sys.stderr)
     return 0 if res.ok else 1
 
@@ -456,7 +484,24 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--dry-run", action="store_true", help="plan the next action and print it; execute nothing")
     d.add_argument("--yes", action="store_true",
                    help="skip the privacy notice only; submit/purchase confirmations are never skipped")
-    d.add_argument("--delay", type=float, default=1.0, help="seconds to let the UI settle after each action (default 1.0)")
+    d.add_argument("--delay", type=float, default=0.5,
+                   help="seconds to let the UI settle after a batch, before the next screenshot (default 0.5)")
+    d.add_argument("--action-delay", type=float, default=0.2,
+                   help="pause between actions inside one batch and between tap and type in a fill (default 0.2)")
+    d.add_argument("--max-batch", type=int, default=8,
+                   help="most actions executed per screenshot (default 8; 1 = one action per step)")
+    d.add_argument("--keyboard-limit", type=float, default=0.55, metavar="FRACTION",
+                   help="after typing, targets lower than this fraction of the screen height (hidden by the "
+                        "keyboard) wait for a new screenshot (default 0.55)")
+    d.add_argument("--model", metavar="NAME",
+                   help="Grok model for screen do (default grok-4.3, or $XAI_DO_MODEL; $XAI_MODEL is not used here)")
+    d.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high", "xhigh", "omit"],
+                   help="reasoning effort (default: none on grok-4.3, low on grok-4.5/4.6/4.7, otherwise not sent; "
+                        "'omit' sends nothing)")
+    d.add_argument("--image-size", type=int, default=1024, metavar="PX",
+                   help="long edge of the uploaded screenshot in pixels; coordinates are mapped back "
+                        "(default 1024; 0 uploads the full PNG)")
+    d.add_argument("--jpeg-quality", type=int, default=70, metavar="Q", help="JPEG quality 1-100 (default 70)")
     d.add_argument("--profile", metavar="NAME",
                    help="profile name from ~/.config/termux-grok/profiles/ (chmod 600); a file path also works. "
                         "Without it: the only profile, or a chooser when there are several")
