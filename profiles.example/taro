@@ -1,0 +1,16 @@
+# Example profile "taro" -- FAKE data. Install with:
+#   mkdir -p ~/.config/termux-grok/profiles
+#   cp profiles.example/* ~/.config/termux-grok/profiles/
+#   chmod 600 ~/.config/termux-grok/profiles/*
+#   nano ~/.config/termux-grok/profiles/taro       # replace the fake data
+# One file per person; the file name is the profile name. Free text, one "key: value" per line.
+# The WHOLE file is sent to api.x.ai on every step, so put in only what a form needs.
+# Never put passwords, card numbers or security codes here.
+氏名: 山田 太郎
+フリガナ: ヤマダ タロウ
+生年月日: 1985-04-01
+性別: 男性
+郵便番号: 100-0001
+住所: 東京都千代田区千代田1-1
+電話番号: 090-0000-0001
+メールアドレス: taro@example.com

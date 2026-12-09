@@ -16,3 +16,4 @@ dump-*.html
 
 # real local profile (the shipped example is profile.example)
 profile
+profiles/

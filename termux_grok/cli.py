@@ -278,9 +278,8 @@ def cmd_screen(a) -> int:
 
 
 def cmd_screen_do(a) -> int:
-    from . import agent, shizuku
+    from . import agent, profiles, shizuku
     from .grok import GrokClient
-    profile = None if a.no_profile else agent.load_profile(a.profile)
     if a.max_steps < 1:
         raise SystemExit("--max-steps must be at least 1")
     if a.wait is not None and a.wait < 0:
@@ -289,6 +288,23 @@ def cmd_screen_do(a) -> int:
         agent.open_commands(a.open, a.browser)  # validate early
     elif a.browser:
         raise SystemExit("--browser needs --open URL")
+    if a.return_to:
+        if a.open:
+            raise SystemExit("use either --open (loads a page) or --return-to (resumes an app), not both")
+        agent.classify_open_target(a.return_to)
+        if agent.classify_open_target(a.return_to) != "package":
+            raise SystemExit("--return-to expects an Android package name, e.g. com.brave.browser")
+    url_hint = agent.sanitize_url_hint(a.url_hint)
+    if a.url_hint and not url_hint:
+        raise SystemExit("--url-hint expects an http(s) URL")
+    profile = None
+    if not a.no_profile:
+        try:
+            label, profile = profiles.choose_profile(a.profile)
+        except profiles.ProfileCancelled:
+            print("profile selection cancelled", file=sys.stderr)
+            return 1
+        print(f"profile: {label}", file=sys.stderr)
     if not a.yes:
         extra = " and your local profile text" if profile else ""
         ans = input(
@@ -308,17 +324,20 @@ def cmd_screen_do(a) -> int:
     if a.open:
         used = agent.open_target(a.open, a.browser)
         print(f"opened {a.open} ({used})", file=sys.stderr)
+    elif a.return_to:
+        used = agent.bring_to_front(a.return_to)
+        print(f"brought {a.return_to} to the front without opening a URL ({used})", file=sys.stderr)
     if a.wait is not None:
         wait = a.wait
     else:
-        wait = agent.OPEN_SETTLE_WAIT if a.open else agent.DEFAULT_WAIT
+        wait = agent.OPEN_SETTLE_WAIT if (a.open or a.return_to) else agent.DEFAULT_WAIT
     agent.countdown(wait)
     executor = None if a.dry_run else agent.RishExecutor()
     try:
         res = agent.run_agent(
             a.goal, client=client, capture=shizuku.screencap_png, executor=executor,
             profile=profile, max_steps=a.max_steps, dry_run=a.dry_run, delay=a.delay,
-            foreground=agent.foreground_app,
+            foreground=agent.foreground_app, url_hint=url_hint,
             confirm=(lambda q: agent.smart_confirm(q, notify=not a.no_alert)),
         )
     finally:
@@ -326,6 +345,28 @@ def cmd_screen_do(a) -> int:
             executor.close()
     print(f"result: {res.status} after {res.steps} step(s)", file=sys.stderr)
     return 0 if res.ok else 1
+
+
+def cmd_screen_profiles(a) -> int:
+    from . import profiles
+    names = profiles.list_profiles()
+    if not names:
+        print(profiles.how_to_create(), file=sys.stderr)
+        return 1
+    for n in names:
+        print(n)
+    return 0
+
+
+def cmd_install_share(a) -> int:
+    from . import share
+    dest, backup = share.install(a.dir)
+    if backup:
+        print(f"kept your previous helper as {backup}", file=sys.stderr)
+    print(f"installed {dest}")
+    print("In Brave: Share -> Termux. Set TERMUX_GROK_BROWSER if you do not use com.brave.browser.",
+          file=sys.stderr)
+    return 0
 
 
 def cmd_ntp(a) -> int:
@@ -416,8 +457,15 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--yes", action="store_true",
                    help="skip the privacy notice only; submit/purchase confirmations are never skipped")
     d.add_argument("--delay", type=float, default=1.0, help="seconds to let the UI settle after each action (default 1.0)")
-    d.add_argument("--profile", help="local profile file (default: $TERMUX_GROK_PROFILE or ~/.config/termux-grok/profile, chmod 600)")
-    d.add_argument("--no-profile", action="store_true", help="do not read or send any profile file")
+    d.add_argument("--profile", metavar="NAME",
+                   help="profile name from ~/.config/termux-grok/profiles/ (chmod 600); a file path also works. "
+                        "Without it: the only profile, or a chooser when there are several")
+    d.add_argument("--no-profile", action="store_true", help="do not read or send any profile")
+    d.add_argument("--return-to", metavar="PACKAGE",
+                   help="bring this app (e.g. com.brave.browser) back to the front WITHOUT opening a URL "
+                        "(use for share mode; resumes the existing page)")
+    d.add_argument("--url-hint", metavar="URL",
+                   help="the page URL as context for Grok only (query string removed); it is not opened")
     d.add_argument("--wait", type=float, default=None,
                    help="countdown in seconds before the first screenshot so you can switch apps "
                         "(default 5; 3 after --open; 0 disables)")
@@ -428,6 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--no-alert", action="store_true",
                    help="do not notify/vibrate when a confirmation is needed")
     d.set_defaults(fn=cmd_screen_do)
+    pr = ss.add_parser("profiles", help="list profile names (never their contents)")
+    pr.set_defaults(fn=cmd_screen_profiles)
+
+    i = sub.add_parser("install-share", help="install the Android Share-to-Termux helper (~/bin/termux-url-opener)")
+    i.add_argument("--dir", default="~/bin", help="install directory (default ~/bin)")
+    i.set_defaults(fn=cmd_install_share)
 
     n = sub.add_parser("ntp", help="show device clock offset against NTP")
     n.set_defaults(fn=cmd_ntp)

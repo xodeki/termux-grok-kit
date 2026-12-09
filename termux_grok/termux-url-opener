@@ -1,0 +1,42 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# termux-url-opener: Android "Share" (e.g. from Brave) -> Termux -> `screen do`.
+#
+# Installed to ~/bin/termux-url-opener by `python -m termux_grok install-share`.
+# Termux calls it with the shared text as $1 when you share a page to Termux.
+#
+# What it does:
+#   1. takes the first http(s) URL in the shared text and passes it ONLY as a
+#      context hint (--url-hint). The page is NOT reopened, so session/SSL
+#      pages are not reloaded.
+#   2. brings the browser back to the front without a URL (--return-to).
+#   3. lets you pick a profile (termux-dialog radio, or a numbered menu) when
+#      you have several, and asks for the privacy y/N.
+#   4. fills the form on screen and never presses submit without a y/N.
+#
+# Settings (environment variables, optional):
+#   TERMUX_GROK_BROWSER   browser package to return to  (default com.brave.browser)
+#   TERMUX_GROK_DIR       checkout with the code and .env (default ~/termux-grok-kit)
+#   TERMUX_GROK_STEPS     max steps (default 12)
+
+browser="${TERMUX_GROK_BROWSER:-com.brave.browser}"
+dir="${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}"
+steps="${TERMUX_GROK_STEPS:-12}"
+
+url=$(printf '%s' "$1" | grep -oE 'https?://[^[:space:]]+' | head -n 1)
+
+if [ -d "$dir" ]; then
+  cd "$dir" || exit 1
+fi
+if [ -z "$XAI_API_KEY" ] && [ -f .env ]; then
+  set -a
+  . ./.env
+  set +a
+fi
+
+goal="Fill in the form on the screen using the selected profile. Do not press the submit button. 画面のフォームを、選んだプロフィールの情報で入力して。送信ボタンは押さないで"
+
+if [ -n "$url" ]; then
+  exec python -m termux_grok screen do "$goal" --return-to "$browser" --url-hint "$url" --max-steps "$steps"
+else
+  exec python -m termux_grok screen do "$goal" --return-to "$browser" --max-steps "$steps"
+fi

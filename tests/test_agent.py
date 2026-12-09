@@ -348,16 +348,18 @@ class Profile(unittest.TestCase):
         with self.assertRaises(SystemExit):
             agent.load_profile(path)
 
-    def test_example_file_is_fake_and_parses(self):
+    def test_example_profiles_are_fake_and_parse(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        ex = os.path.join(root, "profile.example")
-        self.assertTrue(os.path.isfile(ex))
-        with open(ex, encoding="utf-8") as f:
-            text = f.read()
-        self.assertNotIn("@gmail", text)
-        self.assertIn("example", text)
-        os.chmod(self.write(text, name="copy"), 0o600)
-        self.assertTrue(agent.load_profile(os.path.join(self.home, "copy")))
+        d = os.path.join(root, "profiles.example")
+        names = sorted(os.listdir(d))
+        self.assertGreaterEqual(len(names), 2)
+        for n in names:
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("example.com", text)
+            self.assertNotIn("@gmail", text)
+            copy = self.write(text, name="copy-" + n)
+            self.assertTrue(agent.load_profile(copy))
 
 
 class Executor(unittest.TestCase):

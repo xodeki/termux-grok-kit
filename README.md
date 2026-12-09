@@ -28,6 +28,13 @@ python -m termux_grok screen do "抽選応募フォームに profile の情報�
 
 The tool also asks the system which app is in front (`dumpsys window | grep mCurrentFocus`, through rish) at every capture. If Termux is in front and Grok answers `done`, the answer is ignored, a warning is printed, and the tool waits and looks again (it gives up with a failure after a few tries instead of reporting success). Grok is also told in its instructions to answer `wait`, never `done`, when the screen is the Termux terminal.
 
+**Share mode: bring the page back without reloading it (`--return-to`).** `--open <url>` *reloads* the page. That breaks session / SSL / one-time pages (a reopened URL can come back as a 404). When you share a page from Brave to Termux, the page is already on screen, so use **`--return-to <package>`** instead: it only brings the app back to the front (`monkey -p <pkg> -c android.intent.category.LAUNCHER 1`, falling back to `am start`), which resumes the existing task. Pass the shared URL as **`--url-hint URL`**: it is sent to Grok as context only (scheme, host and path; the query string and fragment are dropped because they can hold tokens) and is never opened. `--open` with a package name does the same bring-to-front.
+
+```sh
+python -m termux_grok screen do "フォームを入力して。送信は押さないで" \
+  --return-to com.brave.browser --url-hint "https://example.com/entry" --profile taro
+```
+
 ```sh
 # Google Form in Brave: open it, wait 3 s, plan only (safe first test)
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
@@ -71,14 +78,29 @@ Safety model:
 * Typing: ASCII goes through `input text`; Japanese text is pasted through the clipboard (`termux-clipboard-set`, so Termux:API is needed and your clipboard is overwritten).
 * Screens that Android marks as secure (some banking/DRM apps) appear black in screenshots; the tool does not try to get around that.
 
-**Profile (optional, local, never in the repo).** `~/.config/termux-grok/profile` (or `$TERMUX_GROK_PROFILE`, or `--profile FILE`; `--no-profile` skips it) must be `chmod 600`. Free text, one `key: value` per line; see [`profile.example`](profile.example) (fake data). The whole file is sent to api.x.ai with every step, so include only what forms need, and never passwords or card data.
+**Profiles (local, never in the repo) – one per person.** Each profile is a file `~/.config/termux-grok/profiles/<name>` (the file name is the profile name), `chmod 600`. Free text, one `key: value` per line, `#` lines ignored; see [`profiles.example/`](profiles.example) (two family members, fake data). The whole file is sent to api.x.ai with every step, so include only what forms need, and never passwords or card data.
 
 ```sh
-mkdir -p ~/.config/termux-grok
-cp profile.example ~/.config/termux-grok/profile
-nano ~/.config/termux-grok/profile        # replace the fake data
-chmod 600 ~/.config/termux-grok/profile
+mkdir -p ~/.config/termux-grok/profiles
+cp profiles.example/* ~/.config/termux-grok/profiles/   # start from the fake examples
+nano ~/.config/termux-grok/profiles/taro                # replace with real data
+nano ~/.config/termux-grok/profiles/hanako
+chmod 600 ~/.config/termux-grok/profiles/*
+python -m termux_grok screen profiles                   # lists NAMES only, never contents
 ```
+
+* `--profile taro` picks one. Without `--profile`: a single profile is used automatically; with several, you are asked (a `termux-dialog radio` list if Termux:API is installed, otherwise a numbered terminal menu); in a non-interactive run it asks you to pass `--profile NAME`.
+* With **no** profile, `screen do` stops and prints how to create one instead of letting Grok fail. `--no-profile` runs without personal data.
+* The old single file `~/.config/termux-grok/profile` (or `$TERMUX_GROK_PROFILE`) still works and appears as `default`.
+* The CLI prints only the chosen profile's *name*.
+
+**Share from Brave to Termux (helper).** [`scripts/termux-url-opener`](scripts/termux-url-opener) is a ready-made Android Share target:
+
+```sh
+python -m termux_grok install-share       # copies it to ~/bin/termux-url-opener (an old one is kept as .bak-<time>)
+```
+
+Then in Brave: open the form, **Share → Termux**. The helper takes the URL from the shared text and passes it as `--url-hint`, brings the browser back with `--return-to` (it does not reopen the URL), lets you choose a profile, and runs a generic goal: *fill the form on screen with the selected profile, don't press submit*. You still get the privacy `y/N`, and a dialog before any submit-like tap. Settings via environment variables: `TERMUX_GROK_BROWSER` (default `com.brave.browser`), `TERMUX_GROK_DIR` (default `~/termux-grok-kit`, where `.env` is read), `TERMUX_GROK_STEPS` (default 12).
 
 Needs Shizuku + `rish` (taps and screenshots). Respect each site's terms: this is for filling in *your own* forms by hand-assist, not for bulk entries or evading limits.
 
@@ -112,7 +134,7 @@ flowchart LR
 | Command | What is sent to Grok | What comes back |
 |---|---|---|
 | `triage` | sender, subject and first 600 chars of up to N recent mails, URLs replaced by `<url>`, every run of 4+ digits replaced by `####` | JSON array `{id, category, urgent, summary}` rendered in the terminal |
-| `screen do` | each step: a screenshot, your goal, the step history, the screen size and (if you have one) your local profile text; privacy notice first unless `--yes` | one strict JSON action (`tap`/`type`/`swipe`/`back`/`wait`/`ask_confirm`/`done`) that is validated, then executed through `rish` |
+| `screen do` | each step: a screenshot, your goal, the step history, the screen size your local profile text, and (with `--url-hint`) the page URL without its query string; privacy notice first unless `--yes` | one strict JSON action (`tap`/`type`/`swipe`/`back`/`wait`/`ask_confirm`/`done`) that is validated, then executed through `rish` |
 | `screen` | a screenshot + your prompt (asks for confirmation first unless `--yes`) | plain-text description of the UI |
 
 `triage --dry-run` prints the exact prompt that would be sent and makes no API call. The OTP command never contacts any API.
@@ -146,6 +168,9 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 python -m termux_grok screen do "<goal>" --dry-run   # plan the next action only (safe first test)
 python -m termux_grok screen do "<goal>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<goal>" --wait 10    # 10 s countdown to switch apps by hand
+python -m termux_grok screen do "<goal>" --return-to com.brave.browser --url-hint "https://example.com/form" --profile taro --dry-run
+python -m termux_grok screen profiles                # list profile names
+python -m termux_grok install-share                  # install the Share-to-Termux helper
 python -m termux_grok screen do "<goal>" --max-steps 10 --delay 1.5
 python -m termux_grok screen do "<goal>" --yes       # skip the privacy notice only; submit confirmations stay
 python -m termux_grok otp                            # wait, type into the focused field, vibrate
@@ -212,7 +237,7 @@ Detection defaults to **`--mode hybrid`**: one IMAP connection stays in **IDLE**
 python -m unittest discover -s tests -v
 ```
 
-The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
+The tests (run by GitHub Actions on Python 3.9 / 3.11 / 3.13) cover the `screen do` loop against a mocked Grok API and a mocked executor (action validation, step limit, stuck detection, `ask_confirm` / forced confirmation, `--dry-run`, profile permissions, profile listing/choosing, `--return-to` / `--url-hint`, the share helper script, rish command building), code extraction, OTP flag defaults and the missing-`rish` typing fallback, OTP timing-report formatting, selecting the latest saved screenshot and formatting its age, screenshot PNG/base64 transfer (including CRLF-corrupted rish output), digit masking (asserting the code never appears in the outgoing prompt), request shape against a local mock server, and NTP parsing.
 They do **not** call the live xAI API, a real mailbox or `rish`; those paths were not exercised by the test-suite, so please report issues.
 
 ### Troubleshooting `screen`
@@ -240,7 +265,7 @@ python -m termux_grok screen --image shot.png --yes --prompt "What is on this sc
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
 * Mail is opened read-only and never marked as read.
 * Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
-* `screen do` sends a screenshot (and your local profile text, if any) on **every step**; the privacy notice appears first. It never submits, sends or buys without a `y/N` from you.
+* `screen do` sends a screenshot (and your selected local profile text) on **every step**; the privacy notice appears first. It never submits, sends or buys without a `y/N` from you.
 * A screenshot can contain private information – review before sending. By default `screen` may pick an **old** gallery screenshot (it still asks `y/N` unless `--yes`). It prints the file name and age first, and warns more strongly if the file is older than 10 minutes. Confirm you meant that file, or use `--capture` / `--image`.
 
 ## License
@@ -275,6 +300,13 @@ python -m termux_grok screen do "抽選応募フォームに profile の情報�
 
 さらに、撮影のたびに rish 経由で `dumpsys window | grep mCurrentFocus` を実行し、前面のアプリを確認します。Termux が前面なのに Grok が `done` と答えた場合、その答えは無視して警告を出し、少し待って撮り直します（数回続くと、成功ではなく失敗として終了します）。Grok への指示にも「画面が Termux のターミナルなら `done` ではなく `wait` を返す」と書いてあります。
 
+**共有モード: ページを再読み込みせずに戻す（`--return-to`）。** `--open <URL>` はページを**開き直します**。セッション/SSL/ワンタイムのページだと壊れます（開き直した URL が 404 になることがあります）。Brave から Termux に共有したときは、ページはすでに表示されているので、代わりに **`--return-to <パッケージ名>`** を使います。アプリを前面に戻すだけ（`monkey -p <pkg> -c android.intent.category.LAUNCHER 1`、だめなら `am start`）で、既存のタスクが再開されます。共有された URL は **`--url-hint URL`** で渡します。Grok への文脈としてだけ送られ（スキーム・ホスト・パスのみ。トークンが入りうるクエリとフラグメントは削除）、開かれません。`--open` にパッケージ名を渡しても同じく前面に戻します。
+
+```sh
+python -m termux_grok screen do "フォームを入力して。送信は押さないで" \
+  --return-to com.brave.browser --url-hint "https://example.com/entry" --profile taro
+```
+
 ```sh
 # Brave で Google フォームを開く: 開く → 3秒待つ → 計画だけ表示（安全な初回テスト）
 python -m termux_grok screen do "抽選応募フォームに profile の情報を入力して。送信ボタンは押さないで" \
@@ -308,14 +340,29 @@ python -m termux_grok screen do "この画面のフォームを入力して。�
 - 入力: ASCII は `input text`、日本語はクリップボード経由で貼り付けます（`termux-clipboard-set` が必要なので Termux:API を入れてください。クリップボードは上書きされます）。
 - Android が保護している画面（一部の銀行/DRMアプリ）はスクリーンショットが黒くなります。それを回避する処理はしません。
 
-**プロフィール（任意・ローカルのみ・リポジトリには入りません）。** `~/.config/termux-grok/profile`（または `$TERMUX_GROK_PROFILE`、`--profile FILE`。`--no-profile` で読み込まない）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、ダミーデータの [`profile.example`](profile.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、パスワードやカード情報は絶対に書かないでください。
+**プロフィール（ローカルのみ・リポジトリには入りません）— 1人1ファイル。** `~/.config/termux-grok/profiles/<名前>` に置きます（ファイル名がプロフィール名）。必ず `chmod 600` にしてください。1行1項目の `キー: 値` の自由形式で、`#` で始まる行は無視されます。家族2人分のダミー [`profiles.example/`](profiles.example) があります。ファイル全体が毎ステップ api.x.ai に送られるので、フォームに必要な項目だけにし、パスワードやカード情報は絶対に書かないでください。
 
 ```sh
-mkdir -p ~/.config/termux-grok
-cp profile.example ~/.config/termux-grok/profile
-nano ~/.config/termux-grok/profile        # ダミーを自分の情報に書き換える
-chmod 600 ~/.config/termux-grok/profile
+mkdir -p ~/.config/termux-grok/profiles
+cp profiles.example/* ~/.config/termux-grok/profiles/   # ダミーをコピー
+nano ~/.config/termux-grok/profiles/taro                # 本物の情報に書き換える
+nano ~/.config/termux-grok/profiles/hanako
+chmod 600 ~/.config/termux-grok/profiles/*
+python -m termux_grok screen profiles                   # 名前だけ表示（中身は出ません）
 ```
+
+- `--profile taro` で選びます。`--profile` なしの場合: 1つだけなら自動で使い、複数あるときは選択を求めます（Termux:API があれば `termux-dialog radio` のリスト、なければ番号付きメニュー）。対話できない実行では `--profile 名前` を付けるよう案内します。
+- プロフィールが**1つもない**ときは、Grok に失敗させず、作り方を表示して止まります。個人データなしで動かすなら `--no-profile`。
+- 従来の単一ファイル `~/.config/termux-grok/profile`（または `$TERMUX_GROK_PROFILE`）もそのまま使え、`default` という名前で表示されます。
+- CLI が表示するのは選んだプロフィールの**名前**だけです。
+
+**Brave から Termux へ共有（ヘルパー）。** [`scripts/termux-url-opener`](scripts/termux-url-opener) は、そのまま使える Android の共有先スクリプトです。
+
+```sh
+python -m termux_grok install-share       # ~/bin/termux-url-opener にコピー（既存のものは .bak-<日時> に退避）
+```
+
+あとは Brave でフォームを開き、**共有 → Termux**。共有テキストから URL を取り出して `--url-hint` に渡し、`--return-to` でブラウザを前面に戻し（URL は開き直しません）、プロフィールを選ばせ、「画面のフォームを選んだプロフィールで入力して、送信は押さない」という汎用の指示で実行します。プライバシー確認の `y/N` と、送信系のタップ前のダイアログはそのままです。設定は環境変数で: `TERMUX_GROK_BROWSER`（既定 `com.brave.browser`）、`TERMUX_GROK_DIR`（既定 `~/termux-grok-kit`、`.env` を読む場所）、`TERMUX_GROK_STEPS`（既定12）。
 
 Shizuku と `rish` が必要です（タップとスクリーンショット）。各サイトの規約を守り、自分のフォームの入力補助として使ってください。大量応募や制限の回避には使わないでください。
 
@@ -346,6 +393,9 @@ pkg install -y python git && pip install --upgrade git+https://github.com/xodeki
 python -m termux_grok screen do "<指示>" --dry-run   # 次の操作を表示するだけ（安全な初回テスト）
 python -m termux_grok screen do "<指示>" --open "https://docs.google.com/forms/d/e/FORM_ID/viewform" --browser com.brave.browser --dry-run
 python -m termux_grok screen do "<指示>" --wait 10    # 手動でアプリを切り替えるための10秒カウントダウン
+python -m termux_grok screen do "<指示>" --return-to com.brave.browser --url-hint "https://example.com/form" --profile taro --dry-run
+python -m termux_grok screen profiles                # プロフィール名の一覧
+python -m termux_grok install-share                  # 共有ヘルパーをインストール
 python -m termux_grok screen do "<指示>" --max-steps 10 --delay 1.5
 python -m termux_grok screen do "<指示>" --yes       # プライバシー確認のみ省略。送信の確認は残る
 python -m termux_grok otp                            # 待ち受け、フォーカス中の欄に入力、振動
@@ -415,7 +465,7 @@ total 8.37s
 
 ### Grok API の使い方
 
-`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ（とローカルのプロフィールがあればそのテキスト）を送り、検証済みのJSON操作を1つ受け取って `rish` で実行します。`otp` は一切APIに接続しません。
+`termux_grok/grok.py` が `POST https://api.x.ai/v1/responses` を呼びます（`XAI_API_KEY`、モデルは `XAI_MODEL`、既定 `grok-4.7`）。`triage` はマスク済みのテキストのみ、`screen` は確認のうえスクリーンショットを送信します。`screen do` は毎ステップ、スクリーンショット・指示・履歴・画面サイズ・選んだローカルプロフィールのテキスト（と `--url-hint` があればクエリを除いたページURL）を送り、検証済みのJSON操作を1つ受け取って `rish` で実行します。`otp` は一切APIに接続しません。
 
 ### `screen` が `invalid_image` になるとき
 

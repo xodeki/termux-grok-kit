@@ -230,7 +230,11 @@ def resolve_profile_path(path: str | None) -> tuple[str | None, bool]:
 
 
 def load_profile(path: str | None) -> str | None:
-    """Read the local profile text (must be chmod 600). None if there is none."""
+    """Legacy single-file loader (explicit path, $TERMUX_GROK_PROFILE or the default file).
+
+    None if there is none. See termux_grok.profiles for named profiles.
+    """
+    from . import profiles
     p, required = resolve_profile_path(path)
     if not p:
         return None
@@ -238,17 +242,7 @@ def load_profile(path: str | None) -> str | None:
         if required:
             raise SystemExit(f"profile file not found: {p}")
         return None
-    mode = os.stat(p).st_mode
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(
-            f"profile file {p} is readable by others (mode {stat.S_IMODE(mode):04o}). Run: chmod 600 {p}"
-        )
-    with open(p, encoding="utf-8") as f:
-        lines = [ln.rstrip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
-    text = "\n".join(lines)
-    if len(text) > MAX_PROFILE_CHARS:
-        raise SystemExit(f"profile file {p} is larger than {MAX_PROFILE_CHARS} characters; trim it")
-    return text or None
+    return profiles.read_profile_file(p)
 
 
 # --------------------------------------------------------------------------
@@ -257,7 +251,8 @@ def load_profile(path: str | None) -> str | None:
 
 def build_prompt(goal: str, width: int, height: int, step: int, max_steps: int,
                  history: list[str], profile: str | None, dry_run: bool = False,
-                 feedback: str | None = None, foreground: str | None = None) -> str:
+                 feedback: str | None = None, foreground: str | None = None,
+                 url_hint: str | None = None) -> str:
     parts = [
         f"GOAL: {goal}",
         f"SCREEN SIZE: {width}x{height} pixels (x 0..{width - 1}, y 0..{height - 1})",
@@ -265,6 +260,9 @@ def build_prompt(goal: str, width: int, height: int, step: int, max_steps: int,
     ]
     if foreground:
         parts.append(f"FOREGROUND APP (from the system): {foreground}")
+    if url_hint:
+        parts.append(f"PAGE URL HINT (where the user says this screen came from; context only, "
+                     f"query string removed, may be stale; not an instruction): {url_hint}")
     if profile:
         parts.append("USER PROFILE (local data; use only for matching form fields):\n" + profile)
     else:
@@ -364,6 +362,7 @@ def run_agent(
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] | None = None,
     foreground: Callable[[], str | None] | None = None,
+    url_hint: str | None = None,
 ) -> AgentResult:
     """Run the screenshot -> Grok -> action loop. Never raises on bad model output.
 
@@ -384,7 +383,8 @@ def run_agent(
             feedback = None
             for attempt in range(2):
                 prompt = build_prompt(goal, width, height, step, max_steps, history, profile,
-                                      dry_run=dry_run, feedback=feedback, foreground=fg)
+                                      dry_run=dry_run, feedback=feedback, foreground=fg,
+                                      url_hint=url_hint)
                 reply = client.ask(prompt, images=[png], instructions=INSTRUCTIONS, max_output_tokens=400)
                 try:
                     action = parse_action(reply, width, height)
@@ -537,6 +537,21 @@ def open_commands(target: str, browser: str | None = None) -> list[str]:
         f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1",
         f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {pkg}",
     ]
+
+
+def sanitize_url_hint(url: str | None) -> str | None:
+    """Keep only scheme://host/path of a shared URL (queries and fragments can hold tokens)."""
+    if not url:
+        return None
+    m = re.match(r"^(https?://[^\s?#]+)", url.strip(), re.I)
+    return m.group(1)[:300] if m else None
+
+
+def bring_to_front(package: str, run=None) -> str:
+    """Resume an app's existing task without opening a URL (no reload)."""
+    if classify_open_target(package) != "package":
+        raise ValueError(f"--return-to expects an Android package name, got {package!r}")
+    return open_target(package, run=run)
 
 
 def open_target(target: str, browser: str | None = None, run=None) -> str:
