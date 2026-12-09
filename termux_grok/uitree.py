@@ -510,70 +510,114 @@ def _is_noise(t: str) -> bool:
     return t.strip().lower() in _NOISE or len(t.strip()) == 0
 
 
-def _field_label(nodes: list[Node], idx: int, prev_field_order: int, f: Node,
-                 used: set | None = None, req: list | None = None) -> str:
-    """Label for an input.
+def _inside(bounds: tuple, x: int, y: int) -> bool:
+    return bounds[0] <= x < bounds[2] and bounds[1] <= y < bounds[3]
 
-    content-desc on the node first. Native apps: the hint (that is how they label
-    inputs). Web pages: the text between the previous field and this one (the
-    question / <label>), the last two pieces joined, e.g. "お名前 / 例）山田 太郎".
+
+def _is_within(n: Node, anc: Node) -> bool:
+    p = n.parent
+    while p is not None:
+        if p is anc:
+            return True
+        p = p.parent
+    return False
+
+
+REQUIRED_MARKS = ("*", "＊", "※", "必須", "required", "Required")
+
+
+def _field_label(nodes: list[Node], f: Node, inputs: list[Node],
+                 used: set | None = None, req: list | None = None) -> str:
+    """Label for an input, by geometry (not by document order).
+
+    v0.1.6 took the text *between the previous input and this one in the document*.
+    Pages that put the <label> after its input (floating labels, CSS order) and a
+    fixed header placed before the form then shifted every label down by one
+    field, and a field whose label had scrolled away got the header's text.
+
+    Now: the nearest text block directly above the input (left edge within the
+    input's left half, no other input in between, at most ~2 field heights away),
+    or a label on the left on the same row. Text inside any input box
+    (placeholders, values) never counts. Fallbacks: content-desc, the hint /
+    placeholder, the resource-id. Never a far-away heading or a header link.
     """
     own = f.desc or ""
-    fh = max(60, f.bounds[3] - f.bounds[1])
-    between = []
-    for n in nodes[prev_field_order + 1: f.order]:
-        # <label> elements are clickable in Chromium; only real buttons/checkboxes are skipped
-        if n.is_edit or n.is_select or n.is_buttonish or n.in_webview != f.in_webview:
+    l, t, r, b = f.bounds
+    w = max(1, r - l)
+    fh = max(60, b - t)
+    reach = max(200, 2 * fh)
+    above, left, marks = [], [], []
+    for n in nodes:
+        if n is f or n.is_edit or n.is_select or n.is_buttonish or n.is_webview:
+            continue
+        if n.in_webview != f.in_webview:
+            continue
+        txt = n.text or n.desc
+        if not txt:
             continue
         if n.children and n.clickable and not (n.text or n.desc):
             continue
-        t = n.text or n.desc
-        if not t or n.is_webview:
-            continue
         nl, nt, nr, nb = n.bounds
-        above = nb <= f.bounds[1] + 8 and f.bounds[1] - nb <= 4 * fh
-        left = nr <= f.bounds[0] + 8 and abs((nt + nb) // 2 - f.center[1]) <= fh
-        if not (above or left):
+        if nr <= nl or nb <= nt:
             continue
-        if _is_noise(t):
-            if req is not None and t.strip().lower() in ("*", "＊", "必須", "required"):
+        cx, cy = (nl + nr) // 2, (nt + nb) // 2
+        if _is_within(n, f) or any(_inside(x.bounds, cx, cy) for x in inputs):
+            continue      # placeholder / value / floating text inside an input box
+        if nb <= t + 8 and t - nb <= reach and nr > l and nl < r and txt.strip() in REQUIRED_MARKS:
+            marks.append(n)   # "*" / 必須 badge right of the label text
+        if nb <= t + 8 and t - nb <= reach and nr > l and nl < l + w // 2:
+            # no other input between this text and the field
+            if any(x is not f and x.bounds[1] >= nb - 4 and x.bounds[3] <= t + 4
+                   and x.bounds[2] > l and x.bounds[0] < r for x in inputs):
+                continue
+            above.append(n)
+        elif nr <= l + 8 and l - nr <= 400 and abs(cy - (t + b) // 2) <= fh // 2 + 20:
+            left.append(n)
+    block: list[Node] = []
+    if above:
+        nearest = max(above, key=lambda n: (n.bounds[3], n.bounds[1]))
+        if left and t - nearest.bounds[3] > fh // 2:
+            above = []
+        else:
+            gap = max(24, fh // 4)
+            top = nearest.bounds[1]
+            block = [nearest]
+            for n in sorted(above, key=lambda n: -n.bounds[3]):
+                if n is nearest:
+                    continue
+                if n.bounds[3] >= top - gap:
+                    block.append(n)
+                    top = min(top, n.bounds[1])
+    if not block and left:
+        nearest = max(left, key=lambda n: n.bounds[2])
+        cy0 = (nearest.bounds[1] + nearest.bounds[3]) // 2
+        block = [n for n in left if abs((n.bounds[1] + n.bounds[3]) // 2 - cy0) <= fh // 2]
+    block.sort(key=lambda n: (n.bounds[1], n.bounds[0]))
+    for m in marks:
+        if m not in block and any(m.bounds[1] < x.bounds[3] and x.bounds[1] < m.bounds[3]
+                                  and 0 <= m.bounds[0] - x.bounds[2] <= 200 for x in block):
+            if req is not None:
                 req.append(True)
-            continue
-        if t.strip().endswith(("*", "＊", "必須")) and req is not None:
-            req.append(True)
-        between.append((_clean(t.strip().rstrip("*＊").strip() or t, 40), nt, nb, n.order))
-    # the label block: the text nearest above the field plus anything directly attached to it
-    # (a description / example line), but not a heading or another field's text further up
-    block = []
-    if between:
-        gap = max(24, fh // 4)
-        block = [between[-1]]
-        for c in reversed(between[:-1]):
-            if c[2] >= block[0][1] - gap:
-                block.insert(0, c)
-            else:
-                break
-        block = block[:2]
+            if used is not None:
+                used.add(m.order)
+    texts = []
+    for n in block:
+        tx = (n.text or n.desc).strip()
+        if tx.endswith(("*", "＊", "必須")) or tx.lower() in ("*", "＊", "必須", "required"):
+            if req is not None:
+                req.append(True)
         if used is not None:
-            used.update(c[3] for c in block)
+            used.add(n.order)
+        if _is_noise(tx):
+            continue
+        texts.append(_clean(tx.rstrip("*＊").strip() or tx, 40))
+    texts = texts[:2]
     if own:
         label = own
     elif f.hint and not f.in_webview:
         label = f.hint
     else:
-        label = " / ".join(c[0] for c in block) or f.hint
-    if not label:
-        # geometric fallback: nearest text above that overlaps horizontally
-        best, dist = "", 10 ** 9
-        l, t, r, _ = f.bounds
-        for n in nodes:
-            tx = n.text or n.desc
-            if not tx or n.is_edit or _is_noise(tx):
-                continue
-            nl, nt, nr, nb = n.bounds
-            if nb <= t + 4 and nr > l and nl < r and t - nb < dist:
-                best, dist = tx, t - nb
-        label = best if dist < 400 else ""
+        label = " / ".join(texts) or f.hint or _descendant_text(f, 1)
     if not label and f.rid:
         label = f.rid.split("/")[-1]
     return _clean(label)
@@ -610,18 +654,16 @@ def build_tree(xml: str, screen_w: int, screen_h: int) -> UiTree:
             return "below"
         return "visible"
 
-    prev = -1
     fields: list[Element] = []
     label_nodes: set = set()
-    for i, n in enumerate(nodes):
+    inputs = [n for n in nodes if (n.is_edit or n.is_select) and n.area > 0]
+    for n in nodes:
         if not (n.is_edit or n.is_select):
             continue
         if n.area <= 0 or not n.enabled or n.rid.split("/")[-1] in _BROWSER_CHROME_IDS:
-            prev = n.order
             continue
         req: list = []
-        label = _field_label(nodes, i, prev, n, label_nodes, req)
-        prev = n.order
+        label = _field_label(nodes, n, inputs, label_nodes, req)
         kind = "select" if n.is_select else "field"
         value = n.text if n.is_edit else (n.text or _descendant_text(n, 1))
         hint = _clean(n.hint)

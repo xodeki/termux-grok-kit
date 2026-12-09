@@ -28,6 +28,14 @@ WEB_BOTTOM = 2160
 WEB_BOTTOM_KB = 1330
 PREFS = ["北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県", "茨城県", "栃木県", "群馬県",
          "埼玉県", "千葉県", "東京都", "神奈川県", "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県"]
+PREFS47 = ["北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県", "茨城県", "栃木県", "群馬県",
+           "埼玉県", "千葉県", "東京都", "神奈川県", "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県",
+           "岐阜県", "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県", "奈良県", "和歌山県",
+           "鳥取県", "島根県", "岡山県", "広島県", "山口県", "徳島県", "香川県", "愛媛県", "高知県", "福岡県",
+           "佐賀県", "長崎県", "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県"]
+# what the shop page's postal-code lookup fills in (like ajaxzip3)
+ZIP_LOOKUP = {"0900000": ("北海道", "北見市"), "1000001": ("東京都", "千代田区")}
+HEADER = (790, WEB_TOP + 10, 1060, WEB_TOP + 90)   # fixed "ショップへ戻る" link, top right
 
 
 def mangle(text: str) -> str:
@@ -73,10 +81,47 @@ def long_form():
     return items, y
 
 
+def shop_form():
+    """The layout from the v0.1.6 phone run: a fixed header link, then the form (labels above the boxes)."""
+    items, y = [], 120
+    items.append(dict(kind="heading", text="会員情報登録", y=y, h=80))
+    y += 100
+    items.append(dict(kind="heading", text="以下のフォームに必要事項をご入力ください。", y=y, h=60))
+    y += 70
+    items.append(dict(kind="heading", text="＊は入力必須項目です", y=y, h=60))
+    y += 110
+    for label, rid, pw, ph in [("お名前", "name", False, "例）山田太郎"), ("お名前（フリガナ）", "kana", False, "例）ヤマダタロウ"),
+                               ("メールアドレス", "email", False, "例）info@example.com"),
+                               ("メールアドレス確認", "email2", False, ""),
+                               ("パスワード", "pw", True, ""), ("パスワード確認", "pw2", True, "")]:
+        items.append(dict(kind="field", label=label, rid=rid, password=pw, y=y, h=190, ph=ph))
+        y += 260
+    items.append(dict(kind="radios", label="メールマガジン", rid="mag", options=["希望します。", "希望しません。"], y=y, h=150))
+    y += 220
+    for label, rid, ph in [("電話番号", "tel", "例）09012345678"), ("郵便番号", "zip", "例）1000001")]:
+        items.append(dict(kind="field", label=label, rid=rid, password=False, y=y, h=190, ph=ph))
+        y += 260
+    items.append(dict(kind="select", label="都道府県", rid="pref", y=y, h=190))
+    y += 260
+    for label, rid, ph in [("市区町村", "city", "例）港区"), ("それ以降の住所", "addr", "例）1-2-3")]:
+        items.append(dict(kind="field", label=label, rid=rid, password=False, y=y, h=190, ph=ph))
+        y += 260
+    items.append(dict(kind="heading", text="会員規約について", y=y, h=80))
+    y += 900
+    return items, y
+
+
 class BraveSim:
     def __init__(self, focus_delay=0.5, deaf_taps=0, sdk=34, cmd_cost=0.12, dump_cost=2.2,
-                 values=None, wrong_focus_once=False):
-        self.items, self.page_h = long_form()
+                 values=None, wrong_focus_once=False, layout="long", label_after=False, popup=False,
+                 rids=True):
+        self.shop = layout == "shop"
+        self.items, self.page_h = shop_form() if self.shop else long_form()
+        self.prefs = PREFS47 if self.shop else PREFS
+        self.label_after = label_after     # <label> after its <input> in the document (CSS puts it above)
+        self.popup_overlay = popup         # an autofill popup sits on top of the keyboard and eats taps
+        self.rids = rids                   # Chromium exposes the HTML id as resource-id (not always)
+        self.header_taps = 0
         self.values = dict(values or {})
         self.radio = {}            # rid -> chosen option
         self.checked = set()
@@ -154,45 +199,70 @@ class BraveSim:
         return bottom > WEB_TOP and top < self.web_bottom()
 
     # ---- the UI dump --------------------------------------------------------------
+    def _vis(self, b):
+        return b[3] > WEB_TOP and b[1] < self.web_bottom()
+
     def xml(self):
         self.dumps += 1
         if self.popup is not None:
             return self._popup_xml()
         kids = []
+
+        def add(n_b, mk):
+            if self._vis(n_b):
+                kids.append(mk())
+        if self.shop:
+            # position:fixed header: first in the document, always at the top of the page view
+            kids.append(node("android.view.View", HEADER, text="ショップへ戻る", clickable=True, focusable=True,
+                             children=(node("android.widget.TextView", HEADER, text="ショップへ戻る"),)))
         for it in self.items:
             top = self.to_screen(it["y"])
-            if not self.visible(top, top + it["h"]):
-                continue   # Brave only exposes what is on screen
             k = it["kind"]
+            rid = it.get("rid", "") if self.rids else ""
             if k == "heading":
-                kids.append(node("android.widget.TextView", (40, top, 1040, top + 80), text=it["text"]))
+                b = (40, top, 1040, top + it["h"])
+                add(b, lambda b=b, it=it: node("android.widget.TextView", b, text=it["text"]))
             elif k in ("field", "select"):
-                kids.append(node("android.widget.TextView", (40, top, 600, top + 50), text=it["label"], clickable=True))
-                kids.append(node("android.widget.TextView", (610, top + 5, 680, top + 45), text="*"))
+                lb = (40, top, 600, top + 50)
+                sb = (610, top + 5, 680, top + 45)
+                label = [lambda lb=lb, it=it: node("android.widget.TextView", lb, text=it["label"], clickable=True),
+                         lambda sb=sb: node("android.widget.TextView", sb, text="*")]
                 b = self.input_box(it)
                 if k == "field":
                     v = self.values.get(it["rid"], "")
                     if it["password"] and v:
                         v = "•" * len(v)
-                    kids.append(node("android.widget.EditText", b, text=v, rid=it["rid"], clickable=True,
-                                     focusable=True, focused=self.focused == it["rid"], password=it["password"]))
+                    ph = it.get("ph") or None
+                    box = lambda b=b, v=v, it=it, ph=ph, rid=rid: node(
+                        "android.widget.EditText", b, text=v, rid=rid, clickable=True, focusable=True,
+                        focused=self.focused == it["rid"], password=it["password"], hint=ph)
                 else:
                     v = self.values.get(it["rid"], "選択してください")
-                    kids.append(node("android.widget.Spinner", b, text=v, rid=it["rid"], clickable=True, focusable=True))
+                    box = lambda b=b, v=v, rid=rid: node("android.widget.Spinner", b, text=v, rid=rid,
+                                                          clickable=True, focusable=True)
+                parts = ([(b, box)] + [(lb, label[0]), (sb, label[1])]) if self.label_after \
+                    else ([(lb, label[0]), (sb, label[1])] + [(b, box)])
+                for bb, mk in parts:
+                    add(bb, mk)
             elif k == "radios":
-                kids.append(node("android.widget.TextView", (40, top, 600, top + 50), text=it["label"]))
+                lb = (40, top, 600, top + 50)
+                add(lb, lambda lb=lb, it=it: node("android.widget.TextView", lb, text=it["label"]))
                 for opt, b in zip(it["options"], self.radio_boxes(it)):
-                    kids.append(node("android.widget.RadioButton", b, checkable=True, clickable=True, focusable=True,
-                                     checked=self.radio.get(it["rid"]) == opt))
-                    kids.append(node("android.widget.TextView", (b[2] + 10, b[1] + 10, b[2] + 380, b[3] - 10), text=opt))
+                    add(b, lambda b=b, opt=opt, it=it: node("android.widget.RadioButton", b, checkable=True,
+                                                            clickable=True, focusable=True,
+                                                            checked=self.radio.get(it["rid"]) == opt))
+                    tb = (b[2] + 10, b[1] + 10, b[2] + 380, b[3] - 10)
+                    add(tb, lambda tb=tb, opt=opt: node("android.widget.TextView", tb, text=opt))
             elif k == "check":
                 b = (40, top, 120, top + 80)
-                kids.append(node("android.widget.CheckBox", b, checkable=True, clickable=True, focusable=True,
-                                 checked=it["rid"] in self.checked))
-                kids.append(node("android.widget.TextView", (130, top + 10, 900, top + 70), text=it["label"]))
+                add(b, lambda b=b, it=it: node("android.widget.CheckBox", b, checkable=True, clickable=True,
+                                               focusable=True, checked=it["rid"] in self.checked))
+                tb = (130, top + 10, 900, top + 70)
+                add(tb, lambda tb=tb, it=it: node("android.widget.TextView", tb, text=it["label"]))
             elif k == "button":
-                kids.append(node("android.widget.Button", (240, top, 840, top + 130), text=it["text"], clickable=True,
-                                 focusable=True))
+                b = (240, top, 840, top + 130)
+                add(b, lambda b=b, it=it: node("android.widget.Button", b, text=it["text"], clickable=True,
+                                               focusable=True))
         wb = self.web_bottom()
         page = node("android.view.View", (0, WEB_TOP, W, wb), children=kids or (node("android.view.View", (0, WEB_TOP, W, wb)),))
         web = node("android.webkit.WebView", (0, WEB_TOP, W, wb), text="会員情報登録", scrollable=True, focusable=True,
@@ -207,7 +277,7 @@ class BraveSim:
     def _popup_xml(self):
         rid, first = self.popup
         opts = []
-        for k, name in enumerate(PREFS[first:first + 8]):
+        for k, name in enumerate(self.prefs[first:first + 8]):
             top = 700 + k * 120
             opts.append(node("android.widget.CheckedTextView", (100, top, 980, top + 120), text=name, clickable=True,
                              checkable=True, checked=self.values.get(rid) == name))
@@ -219,19 +289,27 @@ class BraveSim:
         if self.popup is not None:
             rid, first = self.popup
             k = (y - 700) // 120
-            if 100 <= x < 980 and 700 <= y < 1660 and 0 <= first + k < len(PREFS):
-                self.values[rid] = PREFS[first + k]
+            if 100 <= x < 980 and 700 <= y < 1660 and 0 <= first + k < len(self.prefs):
+                self.values[rid] = self.prefs[first + k]
             self.popup = None
             return
         if not (WEB_TOP <= y < self.web_bottom()):
+            return
+        if self.shop and HEADER[0] <= x < HEADER[2] and HEADER[1] <= y < HEADER[3]:
+            self.header_taps += 1          # the fixed header is on top of the page content
+            return
+        if self.popup_overlay and self.kb and self.web_bottom() - 150 <= y < self.web_bottom():
+            self.popup_taps = getattr(self, "popup_taps", 0) + 1   # the autofill popup took the tap
             return
         for it in self.items:
             if it["kind"] in ("field", "select"):
                 b = self.input_box(it)
                 if b[0] <= x < b[2] and b[1] <= y < b[3]:
                     if it["kind"] == "select":
+                        if getattr(self, "popup_disabled", False):
+                            return
                         cur = self.values.get(it["rid"])
-                        self.popup = (it["rid"], max(0, PREFS.index(cur) - 2) if cur in PREFS else 0)
+                        self.popup = (it["rid"], max(0, self.prefs.index(cur) - 2) if cur in self.prefs else 0)
                         return
                     if self.deaf_taps > 0:
                         self.deaf_taps -= 1
@@ -258,7 +336,14 @@ class BraveSim:
         if not self.focused:
             return
         cur = "" if self.select_all else self.values.get(self.focused, "")
-        self.values[self.focused] = cur + text
+        val = cur + text
+        if self.shop and self.focused == "zip":
+            val = "".join(c for c in val if c.isdigit())[:7]     # digits only, maxlength 7
+            if val in ZIP_LOOKUP:                                # the page fills prefecture and city
+                self.values["pref"], self.values["city"] = ZIP_LOOKUP[val]
+        if self.shop and self.focused == "tel":
+            val = "".join(c for c in val if c.isdigit() or c == "-")[:13]
+        self.values[self.focused] = val
         self.select_all = False
 
     def key(self, code):
@@ -280,7 +365,7 @@ class BraveSim:
     def scroll_by(self, dy):
         if self.popup is not None:
             rid, first = self.popup
-            self.popup = (rid, max(0, min(len(PREFS) - 8, first + (4 if dy > 0 else -4))))
+            self.popup = (rid, max(0, min(len(self.prefs) - 8, first + (4 if dy > 0 else -4))))
             return
         self.scroll = max(0, min(self.max_scroll(), self.scroll + dy))
 

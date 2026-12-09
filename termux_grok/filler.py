@@ -32,7 +32,10 @@ FOCUS_TIMEOUT = 1.5
 FOCUS_POLL = 0.05
 FOCUS_FALLBACK_WAIT = 0.6   # when the focus counter cannot be read
 SCROLL_TRIES = 5
-SELECT_SCROLLS = 10
+SELECT_SCROLLS = 14
+POPUP_MARGIN = 0.07          # share of the screen height an autofill bar (Dashlane, Google) may cover
+                             # above the keyboard
+KB_SETTLE = 0.4              # the keyboard slides in (Simeji): let the layout settle before the next tap
 
 
 @dataclass
@@ -49,6 +52,19 @@ class FillResult:
 # stable ids + ledger
 # --------------------------------------------------------------------------
 
+def _same_box(a, b, tol: int = 6) -> bool:
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def _weak_label(label: str, e: "uitree.Element | None" = None) -> bool:
+    """A label that is only a placeholder like 例）1-2-3 or the HTML id (the real label is off
+    the screen)."""
+    t = (label or "").strip()
+    if e is not None and t and t in (e.rid, getattr(e, "hint", "")):
+        return True
+    return not t or t.startswith(("例", "e.g.", "Ex"))
+
+
 @dataclass
 class Entry:
     sid: int
@@ -57,6 +73,7 @@ class Entry:
     rid: str
     page_y: int
     fixed: bool = False          # outside the scrolling page (toolbar)
+    sticky: bool = False         # inside the page but does not move when it scrolls (fixed header)
     required: bool = False
     password: bool = False
     status: str = ""             # "" | ok | unverified | failed | skipped
@@ -104,7 +121,7 @@ class Registry:
             groups.setdefault(_sig(e), []).append(e)
         deltas = []
         for sig, els in groups.items():
-            ents = [en for en in self.entries.values() if not en.fixed and _esig(en) == sig]
+            ents = [en for en in self.entries.values() if not en.fixed and not en.sticky and _esig(en) == sig]
             if len(els) == 1 and len(ents) == 1:
                 deltas.append(ents[0].page_y - els[0].center[1])
         if deltas:
@@ -112,33 +129,88 @@ class Registry:
             offset = deltas[len(deltas) // 2]
         else:
             offset = self.offset + expected_delta
+        moved = abs(offset - self.offset) > 30
         self.offset = offset
         used: set[int] = set()
         new: list[int] = []
-        for e in sorted(tree.elements, key=lambda x: (x.bounds[1], x.bounds[0])):
+        order = sorted(tree.elements, key=lambda x: (x.bounds[1], x.bounds[0]))
+        match: dict[int, Entry] = {}
+
+        def page_y(e):
             fixed = not (e.in_webview or not tree.has_webview)
-            py = e.center[1] + (0 if fixed else offset)
+            return fixed, e.center[1] + (0 if fixed else offset)
+
+        def free(en, fixed, kind):
+            return en.sid not in used and en.fixed == fixed and en.kind == kind
+
+        # 1) sticky things (a position:fixed header): same signature and the same place on the
+        #    screen although the page scrolled
+        for k, e in enumerate(order):
+            if k in match:
+                continue
+            fixed, _py = page_y(e)
+            for en in self.entries.values():
+                if not free(en, fixed, e.kind) or _esig(en) != _sig(e) or en.last is None:
+                    continue
+                if en.sticky or (moved and _same_box(en.last.bounds, e.bounds)):
+                    en.sticky = True
+                    match[k] = en
+                    used.add(en.sid)
+                    break
+        # 2) same signature, near the same page position
+        for k, e in enumerate(order):
+            if k in match:
+                continue
+            fixed, py = page_y(e)
             sig = _sig(e)
             best, dist = None, None
             for en in self.entries.values():
-                if en.sid in used or en.fixed != fixed:
-                    continue
-                if _esig(en) != sig:
+                if not free(en, fixed, e.kind) or _esig(en) != sig or en.sticky:
                     continue
                 d = abs(en.page_y - py)
                 if d <= self.tolerance and (dist is None or d < dist):
                     best, dist = en, d
+            if best is not None:
+                match[k] = best
+                used.add(best.sid)
+        # 3) same kind at the same page position and column, label changed (its label text
+        #    scrolled off the screen, or came back)
+        for k, e in enumerate(order):
+            if k in match:
+                continue
+            fixed, py = page_y(e)
+            best, dist = None, None
+            for en in self.entries.values():
+                if not free(en, fixed, e.kind) or en.sticky or en.last is None:
+                    continue
+                if e.rid and en.rid and e.rid != en.rid:
+                    continue
+                d = abs(en.page_y - py)
+                lb = en.last.bounds
+                if d <= 40 and abs(lb[0] - e.bounds[0]) <= 40 and abs(lb[2] - e.bounds[2]) <= 40 \
+                        and (dist is None or d < dist):
+                    best, dist = en, d
+            if best is not None:
+                match[k] = best
+                used.add(best.sid)
+        for k, e in enumerate(order):
+            fixed, py = page_y(e)
+            best = match.get(k)
             if best is None:
                 best = Entry(self.next_id, e.kind, e.label, e.rid, py, fixed)
                 self.entries[best.sid] = best
                 self.next_id += 1
                 new.append(best.sid)
-            used.add(best.sid)
-            best.page_y, best.label = py, e.label or best.label
+            # a label seen with the whole block on screen is better than a partial one
+            if e.label and (not best.label or not _weak_label(e.label, e)
+                            or _weak_label(best.label, best.last)):
+                best.label = e.label
+            best.page_y = py
             best.required = best.required or e.required
             best.password = best.password or (e.kind == "field" and e.is_password)
             best.value, best.checked = e.value, e.checked
             e.id = best.sid
+            e.label = best.label or e.label
             best.last = e
         tree.elements.sort(key=lambda x: (x.bounds[1], x.bounds[0]))
         return new
@@ -202,6 +274,7 @@ class TreeSession:
     full_bottom: int = 0         # WebView bottom without the keyboard
     kb_bottom: int = 0           # WebView bottom with the keyboard up (once seen)
     last_scroll: tuple = (0, 0)  # (asked, moved) pixels of the latest page scroll
+    settle_until: float = 0.0    # no taps before this time (keyboard still sliding in)
     _dump_failures: int = 0
 
     def __post_init__(self) -> None:
@@ -253,6 +326,9 @@ class TreeSession:
         """Where the WebView ends while the keyboard is up (seen earlier, else the configured guess)."""
         return self.kb_bottom or int(self.keyboard_limit * self.tree.screen_h)
 
+    def _popup_margin(self) -> int:
+        return int(POPUP_MARGIN * self.tree.screen_h)
+
     def _keyboard_top(self) -> int | None:
         if not self.kb_up:
             return None
@@ -268,6 +344,8 @@ class TreeSession:
             if not (self.tree.has_webview and not self.moved and self.full_bottom
                     and self.tree.viewport[3] < self.full_bottom - 150):
                 b = min(b, kb)
+            if in_webview:
+                b -= self._popup_margin()     # an autofill bar may sit on top of the keyboard
         elif in_webview and self.full_bottom:
             b = max(b, self.full_bottom)
         return l, t, r, b
@@ -322,11 +400,26 @@ class TreeSession:
                 return el
             if entry is None:
                 return None
+            if entry.sticky or entry.fixed:
+                # a fixed header or the toolbar: scrolling never brings it anywhere
+                if el is not None and self.tree.is_reachable(el, self._keyboard_top()):
+                    return el
+                self.log(f"{self.tag} #{sid} \"{entry.label}\" stays fixed on the screen; not scrolling to it")
+                return None
             if el is None and not self.moved:
                 ghost = self._ghost(entry)      # where it must be (the tree may predate a change)
                 if inside(ghost):
                     self.tree.elements.append(ghost)
                     return ghost
+            if self.kb_up is not False and not self.moved:
+                # Content does not move when the keyboard goes away: no check, scroll or dump
+                cand = el if el is not None else self._ghost(entry)
+                if cand is not None and self.hide_keyboard():
+                    self.log(f"{self.tag} hiding the keyboard to reach #{sid} \"{entry.label}\"")
+                    if inside(cand):
+                        if el is None:
+                            self.tree.elements.append(cand)
+                        return cand
             # anything typed must be checked while it is still on screen
             self.flush()
             el = self.tree.by_id(sid)
@@ -348,8 +441,15 @@ class TreeSession:
             cur = el.center[1] if el is not None else entry.page_y - self.registry.offset
             dy = cur - target
             self.log(f"{self.tag} scrolling {'down' if dy > 0 else 'up'} to #{sid} \"{entry.label}\"")
+            off0 = self.registry.offset
+            before = tuple(sorted((e.id, e.bounds) for e in self.tree.elements))
             self.scroll_by(dy)
-            self.refresh(expected_delta=dy)
+            if not self.refresh(expected_delta=dy):
+                break
+            after = tuple(sorted((e.id, e.bounds) for e in self.tree.elements))
+            if abs(self.registry.offset - off0) < 10 and after == before:
+                self.log(f"{self.tag} the page did not move; giving up on #{sid}")
+                break
         el = self.tree.by_id(sid)
         return el if el is not None and self.tree.is_reachable(el, self._keyboard_top()) else None
 
@@ -370,7 +470,13 @@ class TreeSession:
             self.sleep(FOCUS_POLL)
         return False
 
+    def _settle(self) -> None:
+        wait = self.settle_until - self.clock()
+        if wait > 0:
+            self.sleep(wait)
+
     def _tap_focus(self, el: uitree.Element) -> bool | None:
+        self._settle()
         x, y = el.center
         if hasattr(self.executor, "tap_and_token"):
             tok = self.executor.tap_and_token(x, y)
@@ -456,11 +562,17 @@ class TreeSession:
         el = self.ensure_reachable(sid)
         if el is None:
             return self._result(sid, FillResult("failed", "could not bring the field into view"))
+        if el.kind != "field":
+            return self._result(sid, FillResult("failed", f"#{sid} is not a text field ({el.kind})"))
         if not self.pending:
             self.before = {e.id: e.value for e in self.tree.inputs}
         kb_before = self.kb_up
         clip, err = self._start_clipboard(text)
-        if not self._focus(sid, el):
+        focused = self._focus(sid, el)
+        if kb_before is not True:
+            # the keyboard (and maybe an autofill bar) is sliding in and the page may shift
+            self.settle_until = self.clock() + KB_SETTLE
+        if not focused:
             if clip is not None:
                 clip.join()
             self.flush()
@@ -614,6 +726,8 @@ class TreeSession:
         el = self.ensure_reachable(sid)
         if el is None:
             return self._result(sid, FillResult("failed", "could not bring the dropdown into view"))
+        if el.kind != "select":
+            return self._result(sid, FillResult("failed", f"#{sid} is not a dropdown ({el.kind})"))
         if uitree.value_matches(option, el.value):
             return self._result(sid, FillResult("ok", "already chosen"))
         # the page does not move under the popup, so typed fields are checked afterwards
@@ -623,25 +737,42 @@ class TreeSession:
         if self.kb_up is not False:
             self.hide_keyboard()
         page_tree, page_offset = self.tree, self.registry.offset
+        self._settle()
         self.executor.tap(*el.center)
         self.dirty = self.moved = True
         want = uitree.norm_value(option)
+        page_keys = {(n.text, n.desc, n.bounds) for n in page_tree.nodes}
         last_sig = None
+        opened = False
+        down = True
         for i in range(SELECT_SCROLLS + 1):
             if not self._read_popup():
                 return self._result(sid, FillResult("failed", "the option list could not be read"))
+            # only rows of the list that opened count, never text of the page under it
+            rows = [n for n in self.tree.nodes if (n.text or n.desc) and n.area > 0
+                    and (n.text, n.desc, n.bounds) not in page_keys]
+            if not rows and i == 0 and not opened:
+                self.sleep(0.4)
+                if not self._read_popup():
+                    return self._result(sid, FillResult("failed", "the option list could not be read"))
+                rows = [n for n in self.tree.nodes if (n.text or n.desc) and n.area > 0
+                        and (n.text, n.desc, n.bounds) not in page_keys]
+            if not rows and not opened:
+                self.tree, self.registry.offset = page_tree, page_offset
+                self.dirty, self.moved = True, True
+                return self._result(sid, FillResult("failed", "the dropdown did not open"))
+            opened = True
             hit = None
-            for n in self.tree.nodes:
-                t = uitree.norm_value(n.text or n.desc)
-                if t and (t == want) and n.area > 0:
+            for n in rows:
+                if uitree.norm_value(n.text or n.desc) == want:
                     hit = n
                     break
             if hit is None:
-                for n in self.tree.nodes:
-                    t = uitree.norm_value(n.text or n.desc)
-                    if t and want and want in t and len(t) <= len(want) + 4 and n.area > 0:
-                        hit = n
-                        break
+                # 東京 -> 東京都 is fine, but only one row may fit
+                near = [n for n in rows if want and want in uitree.norm_value(n.text or n.desc)
+                        and len(uitree.norm_value(n.text or n.desc)) <= len(want) + 2]
+                if len(near) == 1:
+                    hit = near[0]
             if hit is not None:
                 self.executor.tap(*hit.center)
                 # the page under the popup did not move: keep its tree, check the choice later
@@ -651,16 +782,22 @@ class TreeSession:
                 return FillResult("pending")
             lists = [n for n in self.tree.nodes if n.scrollable and not n.is_webview and n.area > 0]
             sig = tuple((n.text or "") for n in self.tree.nodes if n.text)[:40]
-            if not lists or sig == last_sig:
+            if not lists:
                 break
+            if sig == last_sig:
+                if down:
+                    down = False     # the end of the list: the option is above where it opened
+                else:
+                    break
             last_sig = sig
             box = min(lists, key=lambda n: n.area)
             l, t, r, b = box.bounds
             h = b - t
+            y0, y1 = (t + int(0.85 * h), t + int(0.15 * h)) if down else (t + int(0.15 * h), t + int(0.85 * h))
             if hasattr(self.executor, "scroll_page"):
-                self.executor.scroll_page((l + r) // 2, t + int(0.85 * h), t + int(0.15 * h))
+                self.executor.scroll_page((l + r) // 2, y0, y1)
             else:
-                self.executor.swipe((l + r) // 2, t + int(0.85 * h), (l + r) // 2, t + int(0.15 * h), 800)
+                self.executor.swipe((l + r) // 2, y0, (l + r) // 2, y1, 800)
             self.dirty = self.moved = True
         if hasattr(self.executor, "back"):
             self.executor.back()   # close the list

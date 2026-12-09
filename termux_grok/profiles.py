@@ -210,3 +210,49 @@ def split_secrets(text: str | None) -> tuple[str | None, dict]:
             continue
         keep.append(ln)
     return ("\n".join(keep) or None), secrets
+
+
+# --------------------------------------------------------------------------
+# Japanese address split: many forms ask 都道府県 (a dropdown), 市区町村 and それ以降の住所
+# separately. Grok guessed the split and sometimes got it wrong, so the CLI does it.
+# --------------------------------------------------------------------------
+
+ADDRESS_KEY_RE = re.compile(r"^\s*(?:住所|address)\s*[:：=]\s*(.+?)\s*$", re.I)
+PART_KEYS_RE = re.compile(r"^\s*(?:都道府県|prefecture|市区町村|city)\s*[:：=]", re.I | re.M)
+PREF_RE = re.compile(r"^(東京都|北海道|(?:京都|大阪)府|.{2,3}?県)")
+CITY_RE = re.compile(r"^(.+?郡.+?[町村]|.+?市.{1,4}?区(?=[^区]|$)|.+?[市区町村])")
+
+
+def address_parts(address: str) -> tuple[str, str, str] | None:
+    """'東京都千代田区千代田1-1' -> ('東京都', '千代田区', '千代田1-1'); None when it is not a
+    Japanese address starting with a prefecture."""
+    a = re.sub(r"^\s*〒?\s*\d{3}-?\d{4}\s*", "", (address or "").strip())
+    m = PREF_RE.match(a)
+    if not m:
+        return None
+    pref, rest = m.group(1), a[m.end():].lstrip()
+    c = CITY_RE.match(rest)
+    if not c:
+        return pref, "", rest
+    city = c.group(1)
+    # a ward of a designated city (札幌市中央区) only when what follows looks like a ward name
+    if "市" in city[:-1] and city.endswith("区"):
+        head = city[:city.index("市") + 1]
+        if not re.fullmatch(r".{1,4}区", city[len(head):]):
+            city = head
+    return pref, city, rest[len(city):].lstrip()
+
+
+def address_lines(profile: str | None) -> str | None:
+    """Extra profile lines with the split address, unless the profile already has them."""
+    if not profile or PART_KEYS_RE.search(profile):
+        return None
+    for ln in profile.splitlines():
+        m = ADDRESS_KEY_RE.match(ln)
+        if m:
+            parts = address_parts(m.group(1))
+            if parts and parts[1]:
+                pref, city, rest = parts
+                return (f"都道府県 (prefecture): {pref}\n市区町村 (city): {city}\n"
+                        f"それ以降の住所 (rest of the address): {rest}")
+    return None

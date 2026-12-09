@@ -131,7 +131,7 @@ class WholeForm(unittest.TestCase):
                  (re.search(r"exec ([\d.]+)s \((\d+) actions\)", l) for l in logs) if m and int(m.group(2))]
         first_t, first_n = steps[0]
         self.assertLess(first_t / first_n, 3.0, "\n".join(logs))       # text fields + a radio
-        self.assertLess(res.timings["exec"] / 10, 4.0, "\n".join(logs))  # whole form incl. a 47-item select
+        self.assertLess(res.timings["exec"] / 10, 4.0, "\n".join(logs))  # whole form incl. a 20-item select
 
     def test_ledger_and_page_lines_in_prompt(self):
         sim, grok, res, logs = run_sim()
