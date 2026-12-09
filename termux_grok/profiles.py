@@ -19,6 +19,8 @@ import subprocess
 import sys
 from typing import Callable
 
+from .textdecode import decode_output
+
 PROFILES_DIR = "~/.config/termux-grok/profiles"
 LEGACY_PROFILE = "~/.config/termux-grok/profile"
 LEGACY_NAME = "default"
@@ -103,8 +105,8 @@ def radio_dialog(names: list[str], title: str = "termux-grok: choose a profile")
         return None
     try:
         r = subprocess.run(["termux-dialog", "radio", "-t", title, "-v", ",".join(names)],
-                           capture_output=True, text=True, timeout=300)
-        data = json.loads(r.stdout or "{}")
+                           capture_output=True, timeout=300)
+        data = json.loads(decode_output(r.stdout) or "{}")
     except Exception:
         return None
     if not isinstance(data, dict):

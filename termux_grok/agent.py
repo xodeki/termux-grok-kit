@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from .grok import parse_json_reply
+from .textdecode import decode_output
 
 DEFAULT_MAX_STEPS = 30
 MAX_AUTO_SCROLLS = 25        # page scrolls by the CLI per run
@@ -472,7 +473,8 @@ KEYCODE_CTRL_LEFT = 113
 KEYCODE_A = 29
 MAX_CLEAR = 300
 RAW_SHOT = "/sdcard/Download/.termux_grok_screen.raw"
-UI_XML = "/data/local/tmp/termux_grok_ui.xml"
+UI_XML = "/data/local/tmp/termux_grok_ui.xml"          # fallback when Termux cannot read /sdcard
+UI_XML_SD = "/sdcard/Download/.termux_grok_ui.xml"     # read directly by Termux (no tty in between)
 UI_DUMP_TIMEOUT = 10
 
 
@@ -496,11 +498,26 @@ def oneshot_dump_ui() -> str | None:
     """UI tree XML through a one-shot `rish -c` (dry runs); None on any problem."""
     try:
         from . import shizuku
+        if shizuku.termux_can_use_sdcard():
+            shizuku.rish_output(_dump_cmd(UI_XML_SD), timeout=UI_DUMP_TIMEOUT + 5)
+            try:
+                xml = _extract_xml(decode_output(shizuku.read_local_copy(UI_XML_SD)))
+                if xml:
+                    return xml
+            except Exception:
+                pass
         out = shizuku.rish_output(_dump_cmd(UI_XML) + f"; cat {UI_XML} 2>/dev/null; rm -f {UI_XML}",
                                   timeout=UI_DUMP_TIMEOUT + 5)
     except Exception:
         return None
-    return out if out and "<hierarchy" in out else None
+    return _extract_xml(out)
+
+
+def _extract_xml(out: str | None) -> str | None:
+    if not out or "<hierarchy" not in out:
+        return None
+    return out[out.find("<?xml") if "<?xml" in out and out.find("<?xml") < out.find("<hierarchy")
+               else out.find("<hierarchy"):]
 
 
 class RishExecutor:
@@ -517,11 +534,14 @@ class RishExecutor:
         self._note: str | None = None
         self._warned_ime = False
         self._saved_clip: str | None = None
+        from . import shizuku
+        # read the UI dump file from /sdcard/Download (no tty in between); else cat through rish
+        self._ui_file_ok = shizuku.termux_can_use_sdcard()
 
     @staticmethod
     def _termux_clipboard_set(text: str) -> None:
         try:
-            subprocess.run(["termux-clipboard-set"], input=text, text=True, check=True, timeout=10)
+            subprocess.run(["termux-clipboard-set"], input=text.encode("utf-8"), check=True, timeout=10)
         except FileNotFoundError:
             raise ExecutorError(
                 "typing needs termux-clipboard-set (pkg install termux-api + the Termux:API app)"
@@ -576,8 +596,8 @@ class RishExecutor:
     def save_clipboard(self) -> None:
         """Remember the user's clipboard (Termux:API) so it can be restored at the end."""
         try:
-            r = subprocess.run(["termux-clipboard-get"], capture_output=True, text=True, timeout=10)
-            self._saved_clip = r.stdout if r.returncode == 0 else None
+            r = subprocess.run(["termux-clipboard-get"], capture_output=True, timeout=10)
+            self._saved_clip = decode_output(r.stdout) if r.returncode == 0 else None
         except Exception:
             self._saved_clip = None
 
@@ -666,13 +686,42 @@ class RishExecutor:
             return True
         return False
 
-    def dump_ui(self) -> str | None:
-        """`uiautomator dump` XML (text through the shell's pipe), or None."""
+    def _ui_path(self) -> str:
+        return UI_XML_SD if self._ui_file_ok else UI_XML
+
+    def _read_ui_file(self) -> str | None:
+        from . import shizuku
         try:
-            out = self.shell.run(_dump_cmd(UI_XML) + f"; cat {UI_XML} 2>/dev/null; echo; rm -f {UI_XML}")
+            return decode_output(shizuku.read_local_copy(UI_XML_SD))
         except Exception:
             return None
-        return out if out and "<hierarchy" in out else None
+
+    def _xml_from(self, out: str | None) -> str | None:
+        """The dump: from the file in /sdcard/Download when Termux can read it, else from the pipe."""
+        if self._ui_file_ok:
+            data = self._read_ui_file()
+            xml = _extract_xml(data)
+            if xml:
+                return xml
+            if data is None and not self._sd_readable():
+                self._ui_file_ok = False
+                self._note = ("cannot read the UI dump from /sdcard/Download (termux-setup-storage); "
+                              "reading it through rish instead")
+        return _extract_xml(out)
+
+    @staticmethod
+    def _sd_readable() -> bool:
+        from . import shizuku
+        return shizuku.termux_can_use_sdcard()
+
+    def dump_ui(self) -> str | None:
+        """`uiautomator dump` XML, or None."""
+        path = self._ui_path()
+        try:
+            out = self.shell.run(_dump_cmd(path) + f"; cat {path} 2>/dev/null; echo" + ("" if path == UI_XML_SD else f"; rm -f {path}"))
+        except Exception:
+            out = None
+        return self._xml_from(out)
 
     def observe(self, with_tree: bool = True):
         """(screen frame, UI XML or None). screencap and uiautomator run in parallel.
@@ -683,11 +732,12 @@ class RishExecutor:
         """
         from . import imaging, shizuku
         if self._raw_ok:
-            dump = (_dump_cmd(UI_XML) + "; ") if with_tree else ""
+            path = self._ui_path()
+            dump = (_dump_cmd(path) + "; ") if with_tree else ""
             out = self.shell.run(
                 f"rm -f {RAW_SHOT}; screencap {RAW_SHOT} & p=$!; {dump}wait $p; echo __SCAP__$?; "
-                + (f"cat {UI_XML} 2>/dev/null; echo; rm -f {UI_XML}" if with_tree else "true"))
-            xml = out if with_tree and "<hierarchy" in (out or "") else None
+                + ((f"cat {path} 2>/dev/null; echo" + ("" if path == UI_XML_SD else f"; rm -f {path}")) if with_tree else "true"))
+            xml = self._xml_from(out) if with_tree else None
             try:
                 buf = shizuku.read_local_copy(RAW_SHOT)
                 return imaging.parse_raw_screencap(buf), xml
@@ -705,7 +755,7 @@ class RishExecutor:
 
     def close(self) -> None:
         try:
-            self.shell.run(f"rm -f {RAW_SHOT} {UI_XML}")
+            self.shell.run(f"rm -f {RAW_SHOT} {UI_XML} {UI_XML_SD}")
         except Exception:
             pass
         try:
@@ -739,6 +789,47 @@ def _plain_prepared(png: bytes):
     from .imaging import Prepared
     w, h = png_size(png)
     return Prepared(png, "image/png", w, h, w, h, "png")
+
+
+def _read_tree(xml, frame, dump_ui, tag: str, log) -> tuple:
+    """Build the UI tree; on a missing/broken dump, dump once more before giving up.
+
+    Returns (tree or None, short problem description without page content).
+    """
+    from . import uitree
+    size = _frame_size(frame)
+    problem = ""
+    for attempt in (1, 2):
+        if xml:
+            try:
+                tree = uitree.build_tree(xml, *size)
+                if uitree.LAST_PARSE_NOTE:
+                    log(f"{tag} UI dump needed repair: {uitree.LAST_PARSE_NOTE}")
+                if (tree.looks_empty_webview() or not tree.inputs) and dump_ui is not None and attempt == 1:
+                    xml2 = dump_ui()   # the first dump of a page often lacks the WebView content
+                    if xml2:
+                        try:
+                            tree2 = uitree.build_tree(xml2, *size)
+                            if len(tree2.elements) > len(tree.elements):
+                                tree = tree2
+                        except uitree.UiTreeError:
+                            pass
+                if tree.elements:
+                    return tree, ""
+                problem = "no elements in the UI dump"
+            except uitree.UiTreeError as e:
+                problem = str(e)
+        else:
+            problem = "no UI dump received"
+        if attempt == 1 and dump_ui is not None:
+            log(f"{tag} UI tree not usable ({problem}); dumping again")
+            try:
+                xml = dump_ui()
+            except Exception:
+                xml = None
+        else:
+            break
+    return None, problem
 
 
 def run_agent(
@@ -803,6 +894,7 @@ def run_agent(
     reuse_tree = None          # a fresh tree from the last check/scroll (skip the next dump)
     end_reached = False
     scrolls = 0
+    coord_fallback = False     # a step ran on screenshot coordinates because no UI tree could be read
     quiet_scrolls = 0          # scrolls that showed nothing new
     done_overrides = 0
 
@@ -814,6 +906,9 @@ def run_agent(
         left = [x for x in registry.unfilled_required() if x not in skipped]
         if left and status in ("done", "failed", "max_steps", "stuck"):
             notes.append("Required fields still empty: " + ", ".join(left) + ".")
+        if coord_fallback:
+            notes.append("WARNING: part of this run used screenshot coordinates because the UI tree "
+                         "could not be read; check the filled fields.")
         message = " ".join([message] + notes).strip()
         return AgentResult(status, step, message, history, dict(tot), list(skipped))
 
@@ -879,24 +974,23 @@ def run_agent(
             note = executor.take_note() if hasattr(executor, "take_note") else None
             if note:
                 log(f"{tag} {note}")
-            if use_tree and xml:
-                try:
-                    tree = uitree.build_tree(xml, *_frame_size(frame))
-                    if (tree.looks_empty_webview() or not tree.inputs) and dump_ui is not None:
-                        xml2 = dump_ui()   # the first dump of a page often lacks the WebView content
-                        if xml2:
-                            tree2 = uitree.build_tree(xml2, *_frame_size(frame))
-                            if len(tree2.elements) > len(tree.elements):
-                                tree = tree2
-                except uitree.UiTreeError as e:
-                    log(f"{tag} UI tree not usable ({e})")
-                    tree = None
-                if tree is not None and not tree.elements:
-                    tree = None
+            tree_problem = ""
+            if use_tree and not reused:
+                tree, tree_problem = _read_tree(xml, frame, dump_ui, tag, log)
                 if tree is not None:
                     registry.assign(tree)
-            if use_tree and tree is None:
-                log(f"{tag} no usable UI elements; using screenshot coordinates")
+            tree_attempted = xml is not None or dump_ui is not None
+            if use_tree and tree is None and not reused and tree_attempted:
+                if session is not None:
+                    # the tree worked earlier in this run: keep element targeting with the last good
+                    # tree instead of dropping to screenshot coordinates (which mistyped on the phone)
+                    tree = session.tree
+                    log(f"{tag} WARNING: UI tree could not be read ({tree_problem}); retrying failed. "
+                        "Keeping the last good UI tree and element ids; NOT switching to coordinates.")
+                else:
+                    coord_fallback = True
+                    log(f"{tag} WARNING: no usable UI tree ({tree_problem or 'no dump'}); "
+                        "falling back to screenshot coordinates. Text may land in the wrong field.")
             t1 = clock()
             prep = prepare(frame) if prepare else _plain_prepared(as_png(frame))
             t2 = clock()
@@ -1371,8 +1465,8 @@ def dialog_confirm(question: str) -> bool | None:
         return None
     try:
         r = subprocess.run(["termux-dialog", "confirm", "-t", "termux-grok", "-i", question[:300]],
-                           capture_output=True, text=True, timeout=300)
-        data = json.loads(r.stdout or "{}")
+                           capture_output=True, timeout=300)
+        data = json.loads(decode_output(r.stdout) or "{}")
     except Exception:
         return None
     if not isinstance(data, dict) or "text" not in data:

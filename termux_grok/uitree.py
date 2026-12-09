@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
+
+from .textdecode import decode_output
 from dataclasses import dataclass, field
 
 MAX_FIELDS = 40
@@ -100,44 +102,284 @@ def _xml_part(text: str) -> str:
         raise UiTreeError("empty UI dump")
     start = text.find("<hierarchy")
     end = text.rfind("</hierarchy>")
-    if start < 0 or end < 0:
+    if start < 0:
         raise UiTreeError("no <hierarchy> in the UI dump")
+    if end < 0 or end < start:
+        return text[start:]   # cut off before the end: keep what arrived (tolerant scan)
     return text[start:end + len("</hierarchy>")]
 
 
-def parse_dump(text: str) -> list[Node]:
-    """All nodes in document (DFS) order. Raises UiTreeError."""
+# XML 1.0 allowed characters: #x9 #xA #xD #x20-#xD7FF #xE000-#xFFFD #x10000-#x10FFFF
+_XML_ILLEGAL_RE = re.compile("[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\U00010000-\U0010FFFF]")
+_AMP_RE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos);|#[0-9]+;|#x[0-9A-Fa-f]+;)")
+_TAG_NAME_RE = re.compile(r"</?([A-Za-z_][\w.:-]*)")
+_ATTR_NAME_RE = re.compile(r"\s*([\w.:-]+)\s*=\s*")
+_ENTITY_RE = re.compile(r"&(amp|lt|gt|quot|apos|#\d+|#x[0-9A-Fa-f]+);")
+_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+
+
+def _unescape(v: str) -> str:
+    def one(m: re.Match) -> str:
+        e = m.group(1)
+        if e in _ENTITIES:
+            return _ENTITIES[e]
+        try:
+            cp = int(e[2:], 16) if e[1] in "xX" else int(e[1:])
+            return chr(cp) if 0 <= cp <= 0x10FFFF else m.group(0)
+        except ValueError:
+            return m.group(0)
+    return _ENTITY_RE.sub(one, v)
+
+
+def _line_col(text: str, pos: int) -> str:
+    line = text.count("\n", 0, pos) + 1
+    col = pos - (text.rfind("\n", 0, pos) + 1) + 1
+    return f"line {line}, column {col}"
+
+
+def sanitize_xml(text: str) -> tuple[str, int]:
+    """Make a UI dump parseable: drop XML-illegal characters, escape bare '&' and
+    stray '<' inside attribute values. Returns (text, number of fixes).
+
+    Walks the document tag by tag (tracking quotes), so '<' and '>' inside quoted
+    attribute values are treated as text, and text between tags is escaped too.
+    """
+    fixes = 0
+    cleaned = _XML_ILLEGAL_RE.sub("", text)
+    fixes += len(text) - len(cleaned)
+    text = cleaned
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        lt = text.find("<", i)
+        if lt < 0:
+            chunk = text[i:]
+            c2 = _AMP_RE.sub("&amp;", chunk)
+            fixes += c2 != chunk
+            out.append(c2)
+            break
+        chunk = text[i:lt]
+        c2 = _AMP_RE.sub("&amp;", chunk)
+        fixes += c2 != chunk
+        out.append(c2)
+        if text.startswith("<!--", lt):
+            end = text.find("-->", lt + 4)
+            end = n if end < 0 else end + 3
+            out.append(text[lt:end])
+            i = end
+            continue
+        if text.startswith("<?", lt) or text.startswith("<!", lt):
+            end = text.find(">", lt)
+            end = n if end < 0 else end + 1
+            out.append(text[lt:end])
+            i = end
+            continue
+        if not _TAG_NAME_RE.match(text, lt):
+            out.append("&lt;")          # a '<' in text that does not start a tag
+            fixes += 1
+            i = lt + 1
+            continue
+        # a tag: copy it, escaping '<' and bare '&' inside quoted attribute values
+        j = lt + 1
+        quote = ""
+        buf = ["<"]
+        while j < n:
+            c = text[j]
+            if quote:
+                if c == quote:
+                    quote = ""
+                    buf.append(c)
+                elif c == "<":
+                    buf.append("&lt;")
+                    fixes += 1
+                elif c == "&":
+                    m = _AMP_RE.match(text, j)
+                    if m:
+                        buf.append("&amp;")
+                        fixes += 1
+                    else:
+                        buf.append(c)
+                else:
+                    buf.append(c)
+            elif c in "\"'":
+                quote = c
+                buf.append(c)
+            elif c == ">":
+                buf.append(c)
+                j += 1
+                break
+            elif c == "<":
+                buf.append("&lt;")      # stray '<' in a tag outside quotes
+                fixes += 1
+            else:
+                buf.append(c)
+            j += 1
+        out.append("".join(buf))
+        i = j
+    return "".join(out), fixes
+
+
+def _lenient_nodes(text: str) -> tuple[list[tuple[dict, int, int | None]], str]:
+    """Regex-free tolerant scan: every <node ...> / </node> with its attributes.
+
+    Returns ([(attributes, depth, parent index)], problem) where problem is "" or a
+    short note such as "truncated". Broken tails are dropped.
+    """
+    res: list[tuple[dict, int, int | None]] = []
+    stack: list[int] = []
+    i, n = 0, len(text)
+    problem = ""
+    while True:
+        lt = text.find("<", i)
+        if lt < 0:
+            break
+        if text.startswith("</", lt):
+            m = _TAG_NAME_RE.match(text, lt)
+            end = text.find(">", lt)
+            if end < 0:
+                problem = "truncated"
+                break
+            if m and m.group(1) == "node" and stack:
+                stack.pop()
+            i = end + 1
+            continue
+        m = _TAG_NAME_RE.match(text, lt)
+        if not m:
+            i = lt + 1
+            continue
+        name = m.group(1)
+        j = m.end()
+        attrs: dict[str, str] = {}
+        closed = False
+        self_closed = False
+        while j < n:
+            c = text[j]
+            if c in "\"'":
+                e = text.find(c, j + 1)   # skip a quoted value as a whole ('>' may be inside)
+                if e < 0:
+                    problem = "truncated"
+                    j = n
+                    break
+                j = e + 1
+                continue
+            if c == ">":
+                closed = True
+                j += 1
+                break
+            if c == "/" and text.startswith("/>", j):
+                closed = self_closed = True
+                j += 2
+                break
+            if c == "<":
+                break                   # tag never closed: stop this tag here
+            am = _ATTR_NAME_RE.match(text, j)
+            if not am:
+                j += 1
+                continue
+            k = am.end()
+            if k < n and text[k] in "\"'":
+                q = text[k]
+                e = text.find(q, k + 1)
+                if e < 0:
+                    problem = "truncated"
+                    j = n
+                    break
+                attrs[am.group(1)] = _unescape(text[k + 1:e])
+                j = e + 1
+            else:
+                j = k
+        if not closed:
+            problem = problem or "unclosed tag"
+            if name == "node" and not attrs:
+                break
+        if name == "node" and attrs and (closed or "bounds" in attrs):
+            parent = stack[-1] if stack else None
+            res.append((attrs, len(stack), parent))
+            if not self_closed and closed:
+                stack.append(len(res) - 1)
+        i = j
+    return res, problem
+
+
+def _node_from_attrs(a: dict, depth: int, order: int, parent: "Node | None") -> Node:
+    m = _BOUNDS_RE.search(a.get("bounds", ""))
+    bounds = tuple(int(v) for v in m.groups()) if m else (0, 0, 0, 0)
+    return Node(
+        cls=a.get("class", ""), text=a.get("text", ""), desc=a.get("content-desc", ""),
+        rid=a.get("resource-id", ""), hint=a.get("hint", ""), bounds=bounds,  # type: ignore[arg-type]
+        clickable=_flag(a, "clickable"), focusable=_flag(a, "focusable"), focused=_flag(a, "focused"),
+        password=_flag(a, "password"), enabled=a.get("enabled", "true") == "true",
+        checkable=_flag(a, "checkable"), checked=_flag(a, "checked"),
+        scrollable=_flag(a, "scrollable"), package=a.get("package", ""),
+        depth=depth, order=order, parent=parent,
+        in_webview=bool(parent is not None and (parent.in_webview or parent.is_webview)),
+    )
+
+
+LAST_PARSE_NOTE = ""    # how the latest dump was parsed when it was not clean XML (no page content)
+
+
+def _set_note(note: str) -> None:
+    global LAST_PARSE_NOTE
+    LAST_PARSE_NOTE = note
+
+
+def parse_dump(text: str | bytes) -> list[Node]:
+    """All nodes in document (DFS) order. Raises UiTreeError.
+
+    Accepts bytes (decoded as UTF-8, errors="replace"). Tries strict XML first,
+    then XML after sanitizing (illegal characters, bare '&', stray '<'), then a
+    tolerant tag scan. LAST_PARSE_NOTE records which repair was needed.
+    """
+    _set_note("")
+    text = decode_output(text)
+    part = _xml_part(text)
     try:
-        root = ET.fromstring(_xml_part(text))
+        root = ET.fromstring(part)
+        nodes = _nodes_from_etree(root)
     except ET.ParseError as e:
-        raise UiTreeError(f"UI dump is not valid XML ({e})") from None
+        first_err = str(e)
+        fixed, nfix = sanitize_xml(part)
+        nodes = []
+        try:
+            root = ET.fromstring(fixed)
+            nodes = _nodes_from_etree(root)
+            _set_note(f"repaired XML ({nfix} fix(es)) after parse error at {_err_pos(first_err)}")
+        except ET.ParseError:
+            raw, problem = _lenient_nodes(part)
+            by_index: dict[int, Node] = {}
+            for k, (a, depth, parent) in enumerate(raw):
+                nd = _node_from_attrs(a, depth, k, by_index.get(parent) if parent is not None else None)
+                by_index[k] = nd
+                if nd.parent is not None:
+                    nd.parent.children.append(nd)
+                nodes.append(nd)
+            _set_note(f"tolerant scan ({len(nodes)} nodes{', ' + problem if problem else ''}) after "
+                      f"parse error at {_err_pos(first_err)}")
+    if not nodes:
+        raise UiTreeError("UI dump has no nodes")
+    return nodes
+
+
+def _err_pos(err: str) -> str:
+    m = re.search(r"line \d+, column \d+", err)
+    return m.group(0) if m else "unknown position"
+
+
+def _nodes_from_etree(root) -> list[Node]:
     out: list[Node] = []
 
     def walk(el, depth: int, parent: Node | None) -> None:
         for child in el:
             if child.tag != "node":
                 continue
-            a = child.attrib
-            m = _BOUNDS_RE.search(a.get("bounds", ""))
-            bounds = tuple(int(v) for v in m.groups()) if m else (0, 0, 0, 0)
-            n = Node(
-                cls=a.get("class", ""), text=a.get("text", ""), desc=a.get("content-desc", ""),
-                rid=a.get("resource-id", ""), hint=a.get("hint", ""), bounds=bounds,  # type: ignore[arg-type]
-                clickable=_flag(a, "clickable"), focusable=_flag(a, "focusable"), focused=_flag(a, "focused"),
-                password=_flag(a, "password"), enabled=a.get("enabled", "true") == "true",
-                checkable=_flag(a, "checkable"), checked=_flag(a, "checked"),
-                scrollable=_flag(a, "scrollable"), package=a.get("package", ""),
-                depth=depth, order=len(out), parent=parent,
-                in_webview=bool(parent is not None and (parent.in_webview or parent.is_webview)),
-            )
+            n = _node_from_attrs(child.attrib, depth, len(out), parent)
             out.append(n)
             if parent is not None:
                 parent.children.append(n)
             walk(child, depth + 1, n)
 
     walk(root, 0, None)
-    if not out:
-        raise UiTreeError("UI dump has no nodes")
     return out
 
 

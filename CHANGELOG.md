@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.6
+
+Fixes a v0.1.5 phone run in Brave where the log said `UI tree not usable (UI dump is not valid XML (not well-formed (invalid token): line 1, column 4041))`. The run then switched to screenshot coordinates and text went into the wrong fields again. A `UnicodeDecodeError` on byte 0xd0 was also seen.
+
+- **The UI dump is read as a file.** `uiautomator dump` now writes to `/sdcard/Download/.termux_grok_ui.xml`, and Termux reads that file directly as bytes (the same route as the fast screenshot). Output that comes back through rish stdout / a tty can be cut or changed on the way. If Termux cannot read `/sdcard/Download`, the dump goes to `/data/local/tmp` and is read through rish, with a note.
+- **Decoding never fails.** Every subprocess and rish read (the persistent rish shell, one-shot `rish -c`, `termux-clipboard-get`, `termux-dialog`) now reads bytes and decodes them as UTF-8 with `errors="replace"` through one helper (`textdecode.decode_output`). The persistent rish shell used to run in text mode with strict decoding, so one bad byte (0xd0, or a multibyte character cut in half) raised `UnicodeDecodeError`. `termux-clipboard-set` sends UTF-8 bytes.
+- **Broken XML is repaired.** If the strict XML parser fails, the dump is cleaned first: characters XML does not allow are removed, a bare `&` becomes `&amp;` (real entities such as `&amp;` or `&#123;` are left alone), and a stray `<` inside an attribute value becomes `&lt;`. If it still fails, a tolerant tag scan reads every `<node …>` with its attributes, including dumps cut off before `</hierarchy>`. In tests it returns the same nodes, nesting and password flags as the strict parser. The log says which repair was used and where the parse error was (`line 1, column 4041`), without page content.
+- **No silent switch to coordinates.** When a dump is missing or cannot be parsed, it is dumped once more. If the tree worked earlier in the run, the last good tree and its element ids are kept and the log says so. Only when no tree could be read at all does the run use screenshot coordinates. Then the log has a `WARNING`, and the final message repeats it.
+- Tests: 357 tests. New fixtures `ui_bad_amp.xml`, `ui_bad_ctrl.xml`, `ui_bad_truncated_utf8.xml` and `ui_bad_d0.xml` (made from the synthetic Brave form fixture), and `tests/test_v016.py`: repair and tolerant scan, decoding of bad bytes in the rish shell and the clipboard, reading the dump file from Download, the retry before the coordinate fallback, and the loud warning. Not yet tested on a real phone.
+
 ## v0.1.5
 
 Fixes a v0.1.4 phone run on a long registration form in Brave: text landed one field too early (the フリガナ field got the kanji name, the e-mail field the katakana), ASCII was mangled by the Japanese keyboard, element ids changed between dumps, fields further down were never reached, and each field took several seconds.

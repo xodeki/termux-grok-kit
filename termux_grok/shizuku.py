@@ -16,6 +16,8 @@ import base64
 import errno
 import os
 import re
+
+from .textdecode import decode_output
 import shutil
 import subprocess
 
@@ -77,26 +79,33 @@ class Rish:
             raise RuntimeError("`rish` not found. Install Shizuku + rish in Termux (see README).")
         self._p = subprocess.Popen(
             ["rish"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1,
+            stderr=subprocess.STDOUT, bufsize=0,   # bytes: decoded by decode_output (never strict)
         )
         self.run("true")  # wait until the shell answers
 
     def run(self, cmd: str) -> str:
         assert self._p.stdin and self._p.stdout
-        self._p.stdin.write(f"{cmd}; echo {MARK}\n")
+        payload = f"{cmd}; echo {MARK}\n"
+        try:
+            self._p.stdin.write(payload.encode("utf-8"))   # binary pipe (normal)
+        except TypeError:
+            self._p.stdin.write(payload)                   # text stream (tests)
         self._p.stdin.flush()
-        out = []
+        chunks: list[bytes] = []
+        mark = MARK.encode("ascii")
         while True:
             line = self._p.stdout.readline()
+            if isinstance(line, str):
+                line = line.encode("utf-8", "surrogateescape")
             if not line:
                 break
-            if MARK in line:
-                before = line.split(MARK, 1)[0]
+            if mark in line:
+                before = line.split(mark, 1)[0]
                 if before:
-                    out.append(before)  # output without a trailing newline
+                    chunks.append(before)  # output without a trailing newline
                 break
-            out.append(line)
-        return "".join(out)
+            chunks.append(line)
+        return decode_output(b"".join(chunks))
 
     def keyevents(self, codes: list[int]) -> None:
         self.run("input keyevent " + " ".join(str(c) for c in codes))
@@ -114,7 +123,10 @@ class Rish:
     def close(self) -> None:
         try:
             if self._p.stdin:
-                self._p.stdin.write("exit\n")
+                try:
+                    self._p.stdin.write(b"exit\n")
+                except TypeError:
+                    self._p.stdin.write("exit\n")
                 self._p.stdin.flush()
         except Exception:
             pass
@@ -225,9 +237,9 @@ def rish_output(script: str, timeout: float = 30.0) -> str:
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"screencap via rish timed out after {timeout:.0f}s") from e
-    stdout = r.stdout.decode("utf-8", "replace") if isinstance(r.stdout, bytes) else (r.stdout or "")
+    stdout = decode_output(r.stdout)
     if r.returncode != 0:
-        err = r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else (r.stderr or "")
+        err = decode_output(r.stderr)
         raise RuntimeError(
             f"screencap via rish failed (exit {r.returncode}): {(err or stdout)[:300]}"
         )
@@ -291,7 +303,7 @@ def _cleanup(run, path: str, timeout: float) -> None:
 
 
 def _as_text(out) -> str:
-    return out if isinstance(out, str) else out.decode("utf-8", "replace")
+    return decode_output(out)
 
 
 def _parse_size(text: str) -> int:
