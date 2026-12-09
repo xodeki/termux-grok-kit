@@ -2,6 +2,10 @@
 
 [![CI](https://github.com/xodeki/termux-grok-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/xodeki/termux-grok-kit/actions/workflows/ci.yml)
 
+<p align="center"><img src="docs/demo.gif" alt="Demo: tap tgfill in the browser and a registration form is filled in about a second" width="300"></p>
+
+<p align="center"><sub>One tap fills a real registration form; passwords, consent and submit are left to you. The shop name and address bar are blurred. <a href="docs/demo.mp4">MP4</a></sub></p>
+
 Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
 
 - **`form`** (new in v0.2.0) – fill the web form you are looking at in Brave / Chrome with one tap: a bookmarklet reads the form, Grok maps your profile to its fields (JSON only, checked on the phone), tested code fills the page. Never submits. [Details below.](#headline-v020-form--fill-a-web-form-in-brave--chrome-with-one-tap)
@@ -415,6 +419,10 @@ MIT
 ---
 
 ## 日本語
+
+<p align="center"><img src="docs/demo.gif" alt="デモ: ブラウザで tgfill をタップすると登録フォームが約 1 秒で入力される" width="300"></p>
+
+<p align="center"><sub>ワンタップで実際の登録フォームを入力します。パスワード・同意・送信はあなたに残します。ショップ名とアドレスバーはぼかしています。<a href="docs/demo.mp4">MP4</a></sub></p>
 
 Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開発者向けツール集です。標準ライブラリのみで動作します。
 
