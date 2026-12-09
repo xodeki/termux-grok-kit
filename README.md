@@ -25,14 +25,14 @@ A **bookmarklet** reads the form on the page you are looking at, `termux-grok` o
 2. *Map.* The schema goes to `termux-grok form serve` on `127.0.0.1` (secret token). It calls `POST https://api.x.ai/v1/chat/completions` with a strict JSON schema, then **checks the answer**: the ref must exist, a select value must be one of its options (exact value or exact text, never a default), the value must fit `maxlength` (a phone or postal code may lose its hyphens to fit; nothing is cut), every typed value must come from your profile (so text a page writes into its labels cannot be filled in), no password fields, no consent / terms boxes, no read-only fields, nothing twice. A confirm field (`メールアドレス（確認用）`) gets the value of the field it confirms. The profile's `住所:` line is split into 都道府県 / 市区町村 / それ以降の住所 as before.
 3. *Fill.* In page order, with the browser's own value setter and `input` / `change` / `blur` events (React / Vue forms see it). After the postal code it waits 0.5 s so the shop's own address lookup can run, and fields that already hold the right value are left alone. Filled fields get a green outline, fields for you an orange one, and a small panel says **Filled / Skipped / Needs you** (passwords, consent boxes, required fields the profile has nothing for). The phone vibrates when it is done (`--no-vibrate`). **It never presses submit and never ticks consent / terms boxes.**
 
-**30-second setup** (phone, Termux; `XAI_API_KEY` set, a profile in `~/.config/termux-grok/profiles/`, Termux:API app + `pkg install termux-api`)
+**30-second setup** (phone, Termux; `XAI_API_KEY` in `~/termux-grok-kit/.env`, a profile in `~/.config/termux-grok/profiles/`, Termux:API app + `pkg install termux-api`)
 
 ```sh
 pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
-termux-grok form bookmarklet      # makes the bookmarklet with your token and copies it
+termux-grok form bookmarklet      # makes a short loader (~700 characters) with your token and copies it
 ```
 
-In Brave: open any page → ⋮ → ☆ (add bookmark) → ⋮ → Bookmarks → long-press the new bookmark → **Edit** → Name `tgfill`, URL: delete everything and **paste** → save.
+In Brave: open any page → ⋮ → ☆ (add bookmark) → ⋮ → Bookmarks → long-press the new bookmark → **Edit** → Name `tgfill`, URL: delete everything and **paste** → save. (v0.2.0 made a 29,000-character bookmarklet and Brave cut it at 5,000 characters; since v0.2.1 it is a short loader that fetches the code from `form serve` each time, so `form serve` must be running. `form bookmarklet --full` makes the old inline one for Chrome or desktop. Updating with `git pull` needs no new bookmark; a new token or port does.)
 
 ```sh
 termux-grok form serve            # choose the profile, confirm, keep it running
@@ -54,6 +54,7 @@ On the form: tap the **address bar**, type **`tgfill`**, tap the suggestion with
 * **Chrome on Android:** since Chrome 142 a public `https://` page asks *"… wants to access devices on your local network"* the first time it calls localhost (Chrome 145+ calls it the *loopback* permission). Allow it once per site. Plain `http://` pages cannot reach localhost at all → copy / paste mode. The server also answers the older Private Network Access preflight (`Access-Control-Allow-Private-Network: true`).
 * **Brave on Android:** the same permission prompt (Brave 1.88+, *Localhost access*); it can also be set in Settings → Site settings → *Localhost access*. Brave Shields filter lists may block requests to localhost on some sites → allow it, or use copy / paste mode.
 * **Starting a bookmarklet on Android:** only from the address bar suggestion (type its name). Opening it from the bookmarks list loads it without the page; pasting `javascript:` into the address bar drops the `javascript:` part.
+* **The loader** (`javascript:` + about 700 characters) tries, in order: `fetch` of `http://127.0.0.1:PORT/tgfill.js` with the token in a header and `new Function`; then, if the page's CSP forbids `unsafe-eval` or `connect-src`, a `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">`; and if that is blocked too (`script-src`), an `alert()` saying so (use `screen do` on such a site). Chrome and Brave treat `127.0.0.1` as potentially trustworthy, so the `http://` URL on an `https://` page is not mixed content; the first request still triggers the local-network / localhost permission, and `form serve` answers the preflight for `GET` with `X-TG-Token` and `Access-Control-Allow-Private-Network: true`. `/tgfill.js` is served only with a valid token. The copy / paste mode needs the full code, so it is reachable when the loader runs but the later `/v1/map` request is blocked, not when the code cannot be loaded at all.
 * A page whose **Content-Security-Policy** (`connect-src`) does not allow `http://127.0.0.1` blocks the request → copy / paste mode. A CSP that blocks bookmarklets entirely is rare but possible; then use `screen do`.
 
 **Known limits:** fields in cross-origin iframes or closed shadow DOM are not seen; custom widgets that are not real inputs (a styled dropdown made of `<div>`s) are not filled; the token is visible to the page's own scripts while the bookmarklet runs, so a hostile page could reuse it while `form serve` runs (it would only get your profile values that fit its form – what filling its form gives it anyway); rotate the token if in doubt; a value Grok reformats beyond what the check accepts (for example romaji of a name the profile has only in kana) is rejected and listed under *Needs you*; the fixture form and the jsdom tests are synthetic.
@@ -222,8 +223,10 @@ pkg update && pkg install python git termux-api
 git clone https://github.com/xodeki/termux-grok-kit && cd termux-grok-kit
 
 cp .env.example .env && chmod 600 .env     # fill in XAI_API_KEY, GMAIL_ADDRESS, GMAIL_APP_PASSWORD
-set -a && . ./.env && set +a
 ```
+
+Since v0.2.1 every `termux-grok` / `python -m termux_grok` command reads that `.env` by itself, also in a fresh Termux session: the first file that exists of `$TERMUX_GROK_DIR/.env`, the repo checkout's `.env`, `~/termux-grok-kit/.env`. Only variables that are not already set are filled in (a real `export` wins), empty values are skipped, a file that group or others can read is **not** loaded (a warning says `chmod 600`), and values are never printed. `TERMUX_GROK_NO_DOTENV=1` turns it off. (The old `set -a && . ./.env && set +a` still works.)
+
 
 * **xAI API key:** <https://console.x.ai>
 * **Gmail app password:** turn on 2-step verification, then <https://myaccount.google.com/apppasswords>. IMAP must be enabled. For Yahoo! JAPAN etc. set `IMAP_HOST`.
@@ -413,14 +416,14 @@ Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開�
 2. *対応付け*: スキーマを `127.0.0.1` の `termux-grok form serve` に送ります（秘密トークン付き）。サーバーは `POST https://api.x.ai/v1/chat/completions`（厳密な JSON スキーマ）を呼び、**答えを検査**します。ref が存在すること、select の値が選択肢の中にあること（value か表示文字の完全一致。既定値は選ばない）、`maxlength` に収まること（電話番号・郵便番号はハイフンを除いて収まるなら可。切り詰めはしない）、入力する値がプロフィール由来であること（ページがラベルに書いた文章は入力されない）、パスワード欄・同意/規約のチェック・読み取り専用欄・二重入力はすべて拒否。確認欄（`メールアドレス（確認用）`）は確認元の欄と同じ値になります。プロフィールの `住所:` はこれまで通り 都道府県 / 市区町村 / それ以降の住所 に分割して渡します。
 3. *入力*: ページの順に、ブラウザ本来の value setter と `input` / `change` / `blur` イベントで入力します（React / Vue のフォームでも反映）。郵便番号のあとは 0.5 秒待ってショップの住所自動入力を待ち、すでに正しい値の欄には触りません。入力した欄は緑、あなたが入力する欄はオレンジの枠になり、小さなパネルに **入力済み / スキップ / 要対応**（パスワード、同意チェック、プロフィールにない必須欄）が出ます。終わるとスマホが振動します（`--no-vibrate` で無効）。**送信ボタンは押さず、同意・規約のチェックも入れません。**
 
-**30秒セットアップ**（スマホの Termux。`XAI_API_KEY` を設定済み、`~/.config/termux-grok/profiles/` にプロフィール、Termux:API アプリ + `pkg install termux-api`）
+**30秒セットアップ**（スマホの Termux。`XAI_API_KEY` を `~/termux-grok-kit/.env` に設定済み、`~/.config/termux-grok/profiles/` にプロフィール、Termux:API アプリ + `pkg install termux-api`）
 
 ```sh
 pip install --upgrade git+https://github.com/xodeki/termux-grok-kit
-termux-grok form bookmarklet      # トークン入りのブックマークレットを作ってクリップボードにコピー
+termux-grok form bookmarklet      # トークン入りの短いローダー（約700文字）を作ってクリップボードにコピー
 ```
 
-Brave で: 適当なページを開く → ⋮ → ☆（ブックマークを追加）→ ⋮ → ブックマーク → 追加したブックマークを長押し → **編集** → 名前 `tgfill`、URL は全部消して**貼り付け** → 保存。
+Brave で: 適当なページを開く → ⋮ → ☆（ブックマークを追加）→ ⋮ → ブックマーク → 追加したブックマークを長押し → **編集** → 名前 `tgfill`、URL は全部消して**貼り付け** → 保存。（v0.2.0 は 29,000 文字のブックマークレットで、Brave が 5,000 文字で切ってしまいました。v0.2.1 からは短いローダーが毎回 `form serve` から本体のコードを取得するので、`form serve` を起動しておく必要があります。`form bookmarklet --full` で従来の全部入りも作れます（Chrome / PC 向け）。`git pull` で更新してもブックマークの作り直しは不要で、トークンやポートを変えたときだけ必要です。）
 
 ```sh
 termux-grok form serve            # プロフィールを選び、確認して、そのまま起動しておく
@@ -442,6 +445,7 @@ termux-grok form serve            # プロフィールを選び、確認して�
 * **Android の Chrome**: Chrome 142 から、公開 `https://` ページが初めて localhost を呼ぶと「ローカルネットワーク上のデバイスへのアクセス」の確認が出ます（Chrome 145 以降は *loopback* の許可）。サイトごとに一度許可してください。`http://` のページからは localhost に届かないので、コピー / 貼り付けモードになります。古い Private Network Access の事前確認（`Access-Control-Allow-Private-Network: true`）にも応答します。
 * **Android の Brave**: 同じ許可の確認が出ます（Brave 1.88 以降、*Localhost access*）。設定 → サイトの設定 → *Localhost access* でも設定できます。Brave Shields のフィルターがサイトによって localhost へのリクエストを止めることがあります → 許可するか、コピー / 貼り付けモードを使ってください。
 * **Android でのブックマークレットの起動**: アドレスバーで名前を入力して出る候補からのみ。ブックマーク一覧から開くとページと切り離されて動かず、`javascript:` をアドレスバーに貼ると `javascript:` の部分が消えます。
+* **ローダー**（`javascript:` + 約700文字）は次の順に試します。①トークンをヘッダーに付けて `http://127.0.0.1:PORT/tgfill.js` を `fetch` し `new Function` で実行 → ②ページの CSP が `unsafe-eval` や `connect-src` を禁止していれば `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">` → ③それも `script-src` で止められたら、そのことを `alert()` で表示（そのサイトでは `screen do` を使ってください）。Chrome / Brave は `127.0.0.1` を安全な送信先として扱うので、`https://` ページから `http://127.0.0.1` を読んでも混在コンテンツになりません。初回は localhost の許可が出ます。`/tgfill.js` は正しいトークンがあるときだけ配信します。コピー / 貼り付けモードは本体のコードが必要なので、ローダーは動いたが後の `/v1/map` が止められた場合に使えます（コード自体を読み込めない場合は使えません）。
 * **Content-Security-Policy**（`connect-src`）で `http://127.0.0.1` を許可していないページではリクエストが止まります → コピー / 貼り付けモード。ブックマークレット自体を止める CSP もまれにあり、その場合は `screen do` を使ってください。
 
 **既知の制限**: 別オリジンの iframe や closed shadow DOM の中の欄は見えません。本物の入力欄でない独自部品（`<div>` で作ったプルダウンなど）には入力できません。ブックマークレットの実行中はトークンがページのスクリプトから見えるため、悪意あるページが `form serve` の起動中にそれを再利用できる可能性があります（得られるのはそのページのフォームに合うプロフィール値で、フォームを入力すれば渡る情報と同じです）。気になる場合は `--rotate` してください。Grok が検査で認められない形に変えた値（プロフィールにかなしかない名前のローマ字など）は拒否され「要対応」に出ます。テスト用フォームと jsdom のテストは合成データです。
@@ -563,8 +567,10 @@ Shizuku と `rish` が必要です（タップとスクリーンショット）�
 pkg update && pkg install python git termux-api
 git clone https://github.com/xodeki/termux-grok-kit && cd termux-grok-kit
 cp .env.example .env && chmod 600 .env    # XAI_API_KEY / GMAIL_ADDRESS / GMAIL_APP_PASSWORD を記入
-set -a && . ./.env && set +a
 ```
+
+v0.2.1 から、すべての `termux-grok` / `python -m termux_grok` コマンドが `.env` を自分で読み込みます（新しい Termux セッションでも可）。使うのは次のうち最初に見つかった1つ: `$TERMUX_GROK_DIR/.env`、リポジトリの `.env`、`~/termux-grok-kit/.env`。すでに設定済みの変数は上書きせず、空の値は無視し、グループや他人が読める権限のファイルは**読み込まず**（`chmod 600` を促す警告を表示）、値は表示しません。`TERMUX_GROK_NO_DOTENV=1` で無効にできます。（従来の `set -a && . ./.env && set +a` も使えます。）
+
 
 - xAI APIキー: <https://console.x.ai>
 - Gmailアプリパスワード: 2段階認証を有効にして <https://myaccount.google.com/apppasswords> で発行（IMAP有効化が必要）。Yahoo!メール等は `IMAP_HOST` を設定。

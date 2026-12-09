@@ -527,22 +527,32 @@ def _form_done(a, summary: str) -> None:
 def cmd_form_bookmarklet(a) -> int:
     from . import form
     cfg = form.load_config(create=True, rotate=a.rotate, port=a.port)
-    bm = form.build_bookmarklet(cfg["token"], cfg["port"])
+    if a.full:
+        bm = form.build_bookmarklet(cfg["token"], cfg["port"])
+    else:
+        bm = form.build_loader(cfg["token"], cfg["port"])
     out = os.path.expanduser(a.out or form.BOOKMARKLET_PATH)
     form._write_private(out, bm + "\n")
     copied = False if a.no_copy else form.clipboard_set(bm)
     if a.print:
         print(bm)
     err = lambda s: print(s, file=sys.stderr)
-    err(f"bookmarklet: {len(bm)} characters, saved to {out} (chmod 600; it contains your token, keep it private)")
+    kind = "full inline" if a.full else "loader"
+    err(f"bookmarklet ({kind}): {len(bm)} characters, saved to {out} (chmod 600; it contains your token, keep it private)")
+    if len(bm) > form.BOOKMARK_LIMIT:
+        err(f"WARNING: {len(bm)} characters is over {form.BOOKMARK_LIMIT}. Brave on Android cuts a bookmark URL at "
+            "5,000 characters, so this will not work there. Use the default loader (without --full).")
     err("copied to the clipboard" if copied else
         "not copied (no termux-clipboard-set): open the file and copy it, or use --print")
     if a.rotate:
         err("NEW token: the old bookmarklet no longer works; replace the bookmark's URL.")
+    if not a.full:
+        err("The loader fetches the full code from `termux-grok form serve` each time you tap it, so `form serve` "
+            "must be running, and a `git pull` needs no new bookmark (only a new token or port does).")
     err(f"""
-Register it in Brave (or Chrome) once:
+Register it in Brave (or Chrome), or replace the URL of the old bookmark:
   1. Open any page, tap the star / "Add bookmark" (Brave: ⋮ menu -> ☆).
-  2. Edit that bookmark: Name = {BOOKMARK_NAME}   URL = long-press, Paste (replace everything).
+  2. Edit that bookmark: Name = {BOOKMARK_NAME}   URL = delete everything, long-press, Paste.
   3. Save.
 Use it on a form:
   1. In Termux: termux-grok form serve   (keep it running)
@@ -557,6 +567,9 @@ def cmd_form_serve(a) -> int:
     cfg = form.load_config(port=a.port)
     if not cfg.get("token"):
         raise SystemExit("no token yet: run `termux-grok form bookmarklet` first and register the bookmark")
+    if not os.environ.get("XAI_API_KEY"):
+        from . import envfile
+        raise SystemExit("XAI_API_KEY is not set: " + envfile.hint())
     label, text = _form_profile(a)
     if not _form_confirm(a, label):
         print("cancelled", file=sys.stderr)
@@ -769,6 +782,9 @@ def build_parser() -> argparse.ArgumentParser:
     fb.add_argument("--port", type=int, help=f"port of `form serve` (default {8765}; saved)")
     fb.add_argument("--rotate", action="store_true", help="new token; the old bookmarklet stops working")
     fb.add_argument("--out", metavar="FILE", help="where to save it (default ~/.config/termux-grok/bookmarklet.txt)")
+    fb.add_argument("--full", action="store_true",
+                    help="the old full inline bookmarklet (~29,000 characters, works without `form serve` but "
+                         "Brave on Android cuts bookmark URLs at 5,000); default: a short loader")
     fb.add_argument("--print", action="store_true", help="also print it on stdout")
     fb.add_argument("--no-copy", action="store_true", help="do not copy it to the clipboard")
     fb.set_defaults(fn=cmd_form_bookmarklet)
@@ -799,6 +815,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    from . import envfile
+    envfile.load()          # a fresh Termux session needs no `set -a && . ./.env`
     a = build_parser().parse_args(argv)
     try:
         return a.fn(a)

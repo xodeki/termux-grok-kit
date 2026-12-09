@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.1
+
+Two fixes after a phone test of v0.2.0.
+
+- **The bookmarklet is now a short loader (704 characters).** Brave on Android cut the 29,158-character v0.2.0 bookmarklet at exactly 5,000 characters when it was pasted into the bookmark's URL field (the saved copy was 5,000 characters long; Brave also rewrote `'` as `%27`), so the code was incomplete. `termux-grok form bookmarklet` now makes a loader of about 700 characters (it prints the length, and warns when it is over 2,000). When tapped, it fetches the full code from `form serve` (`GET http://127.0.0.1:PORT/tgfill.js`, token in the `X-TG-Token` header) and runs it with `new Function`. If the page's CSP blocks `fetch` (`connect-src`) or `unsafe-eval`, it adds a `<script src=".../tgfill.js?t=TOKEN">`; if that is blocked too (`script-src`), or `form serve` is not running or the token is wrong, it shows an `alert()` that says so and points to `screen do`. 127.0.0.1 is treated as potentially trustworthy by Chrome and Brave, so this is not mixed content; the preflight now allows `GET`. The old full inline bookmarklet is `form bookmarklet --full` (needs no running server; over 5,000 characters, so it prints a warning). Because the code now comes from the server, a `git pull` and a restart of `form serve` update it without a new bookmark.
+- **`/tgfill.js` needs the token.** Without a valid token (header or `?t=`) the server answers 401 and sends no code; Host check, `no-store` and `nosniff` as for the other endpoints.
+- **`.env` is loaded automatically** by every subcommand (`form serve` failed with "XAI_API_KEY is not set" in a fresh Termux session). The first existing file of `$TERMUX_GROK_DIR/.env`, the repo checkout's `.env`, `~/termux-grok-kit/.env` is read. Only variables that are not already set are filled in, empty values are skipped, a file readable by group or others is not loaded (warning with the `chmod 600` fix), and values are never printed. `TERMUX_GROK_NO_DOTENV=1` turns it off. `form serve` now checks the key before asking for a profile and says where to put it. README and `.env.example` no longer tell you to `source` it.
+- Tests: the loader (length, ASCII, order of the methods, no injection through token / port), the served endpoint (header / query token, 401 without a token and no code in the body, Host, preflight for GET), `.env` loading (parsing, precedence, permissions, no values printed, every command), and the CLI output (length, warning). `tests/js/loader.test.js` runs the real loader in jsdom against the real server handler: fetch + `new Function`, eval blocked (script tag path), fetch blocked (copy / paste panel), wrong token, server down, and everything blocked (alert). Browser behaviour is from documentation; **not yet tested on a real phone**.
+
 ## v0.2.0
 
 A new way to fill web forms, now the headline: **`termux-grok form`**. `screen do` stays as the fallback.

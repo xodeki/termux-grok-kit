@@ -70,19 +70,39 @@ class ConfigTest(unittest.TestCase):
         self.assertNotEqual(b["token"], a["token"])
         self.assertEqual(form.load_config()["port"], 9001)
 
-    def test_cli_bookmarklet_file(self):
-        out = os.path.join(self.d, "bm.txt")
+    def run_cli(self, *args):
         from termux_grok.cli import main
         err = io.StringIO()
         with redirect_stderr(err), mock.patch.object(form, "clipboard_set", return_value=False):
-            self.assertEqual(main(["form", "bookmarklet", "--out", out, "--port", "8790"]), 0)
+            self.assertEqual(main(["form", "bookmarklet", *args]), 0)
+        return err.getvalue()
+
+    def test_cli_bookmarklet_default_is_the_short_loader(self):
+        out = os.path.join(self.d, "bm.txt")
+        err = self.run_cli("--out", out, "--port", "8790")
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
         with open(out) as f:
             bm = f.read().strip()
         tok = form.load_config()["token"]
         self.assertIn(tok, bm)
+        self.assertLess(len(bm), 1000)
+        self.assertIn("8790", bm)
+        self.assertNotIn("TG.run", bm)
+        self.assertIn(f"{len(bm)} characters", err)             # the length is printed
+        self.assertNotIn("WARNING", err)
+        self.assertNotIn(tok, err)                  # the token is not printed to the terminal
+
+    def test_cli_bookmarklet_full_warns(self):
+        out = os.path.join(self.d, "bm.txt")
+        err = self.run_cli("--out", out, "--port", "8790", "--full")
+        with open(out) as f:
+            bm = f.read().strip()
+        self.assertGreater(len(bm), 20000)
         self.assertIn('"port": 8790', unquote(bm))
-        self.assertNotIn(tok, err.getvalue())        # the token is not printed to the terminal
+        self.assertIn(f"{len(bm)} characters", err)
+        self.assertIn("WARNING", err)
+        self.assertIn("5,000", err)
+        self.assertNotIn(form.load_config()["token"], err)
 
 
 class BookmarkletTest(unittest.TestCase):
@@ -103,6 +123,49 @@ class BookmarkletTest(unittest.TestCase):
 
     def test_ascii_js_astral(self):
         self.assertEqual(form.ascii_js("a😀"), "a\\ud83d\\ude00")
+
+
+class LoaderTest(unittest.TestCase):
+    TOK = "L" * 32
+
+    def test_short_ascii_and_no_core(self):
+        l = form.build_loader(self.TOK, 8765)
+        self.assertTrue(l.startswith("javascript:"))
+        self.assertLess(len(l), 1000)
+        self.assertLess(len(l), form.BOOKMARK_LIMIT)
+        self.assertTrue(all(33 <= ord(c) < 127 for c in l))
+        self.assertLess(len(l), 5000 // 5)              # far below Brave's 5,000-character cut
+        code = unquote(l[len("javascript:"):])
+        self.assertIn("P=8765", code)
+        self.assertIn(f"T='{self.TOK}'", code)
+        self.assertIn("/tgfill.js", code)
+        self.assertNotIn("TG.run", code)
+        self.assertNotIn("createTreeWalker", code)
+
+    def test_order_fetch_function_then_script_then_alert(self):
+        code = unquote(form.build_loader(self.TOK, 8765)[len("javascript:"):])
+        self.assertLess(code.index("fetch("), code.index("new Function"))
+        self.assertLess(code.index("new Function"), code.rindex("S()"))
+        self.assertIn("createElement('script')", code)
+        self.assertIn("alert(", code)
+        self.assertIn("screen do", code)
+        self.assertIn("'X-TG-Token':T", code)           # fetch authenticates with a header
+        self.assertIn("targetAddressSpace:'loopback'", code)
+        self.assertIn("credentials:'omit'", code)
+
+    def test_bad_token_or_port_cannot_inject(self):
+        for t in ("", "short", "x'+alert(1)+'" * 3, "a" * 129):
+            with self.assertRaises(ValueError):
+                form.build_loader(t, 8765)
+        self.assertIn("P=1234,", unquote(form.build_loader(self.TOK, "1234")))
+        with self.assertRaises(ValueError):
+            form.build_loader(self.TOK, "1;alert(1)")
+
+    def test_page_js_is_what_full_inlines(self):
+        js = form.page_js(self.TOK, 8765)
+        self.assertTrue(all(ord(c) < 128 for c in js))
+        self.assertTrue(js.endswith('TG.run({"port": 8765, "token": "' + self.TOK + '"});})();void 0'))
+        self.assertEqual(unquote(form.build_bookmarklet(self.TOK, 8765))[len("javascript:"):], js)
 
 
 class SanitizeTest(unittest.TestCase):
@@ -342,6 +405,61 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(r.status, 404)
         self.assertEqual(self.calls, [])
 
+    def get(self, path="/tgfill.js", headers=None, host=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.port, timeout=5)
+        h = {"Host": host or f"127.0.0.1:{self.srv.port}", "Origin": "https://shop.example.com"}
+        h.update(headers or {})
+        c.request("GET", path, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r, data
+
+    def test_js_endpoint_header_token(self):
+        r, body = self.get(headers={"X-TG-Token": self.TOKEN})
+        self.assertEqual(r.status, 200)
+        self.assertIn("javascript", r.getheader("Content-Type"))
+        self.assertEqual(r.getheader("Cache-Control"), "no-store")
+        self.assertEqual(r.getheader("Access-Control-Allow-Origin"), "https://shop.example.com")
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        js = body.decode("ascii")
+        self.assertEqual(js, form.page_js(self.TOKEN, self.srv.port))
+        self.assertIn("TG.run(", js)
+        self.assertIn(f'"port": {self.srv.port}', js)
+        self.assertEqual(self.calls, [])                  # serving the code does not call Grok
+
+    def test_js_endpoint_query_token_for_script_tag(self):
+        r, body = self.get(path=f"/tgfill.js?t={self.TOKEN}")
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"TG.run(", body)
+
+    def test_js_endpoint_needs_a_valid_token(self):
+        for path, hdr in (("/tgfill.js", {}), ("/tgfill.js", {"X-TG-Token": "wrong"}),
+                          ("/tgfill.js?t=wrong", {}), ("/tgfill.js?t=", {}),
+                          (f"/tgfill.js?t={self.TOKEN[:-1]}", {}), ("/tgfill.js", {"X-TG-Token": ""})):
+            r, body = self.get(path=path, headers=hdr)
+            self.assertEqual(r.status, 401, (path, hdr))
+            self.assertNotIn(b"TG.run", body)
+            self.assertNotIn(b"createTreeWalker", body)
+            self.assertNotIn(self.TOKEN.encode(), body)
+
+    def test_js_endpoint_host_and_other_paths(self):
+        r, body = self.get(headers={"X-TG-Token": self.TOKEN}, host="evil.example.com")
+        self.assertEqual(r.status, 403)
+        self.assertNotIn(b"TG.run", body)
+        r, _ = self.get(path="/other.js", headers={"X-TG-Token": self.TOKEN})
+        self.assertEqual(r.status, 404)
+        r, _ = self.get(path="/", headers={"X-TG-Token": self.TOKEN})
+        self.assertEqual(r.status, 404)
+
+    def test_preflight_allows_get(self):
+        r, _ = self.req("OPTIONS", path="/tgfill.js", headers={"Access-Control-Request-Method": "GET",
+                                                               "Access-Control-Request-Headers": "x-tg-token",
+                                                               "Access-Control-Request-Private-Network": "true"})
+        self.assertEqual(r.status, 204)
+        self.assertIn("GET", r.getheader("Access-Control-Allow-Methods"))
+        self.assertEqual(r.getheader("Access-Control-Allow-Private-Network"), "true")
+
     def test_busy(self):
         self.srv.busy.acquire()
         try:
@@ -360,6 +478,100 @@ class ServerTest(unittest.TestCase):
         r, j = self.req("POST", path="/v1/report", body=b'{"filled": 3, "skipped": 0, "needs": ["x"]}')
         self.assertEqual(r.status, 200)
         self.assertEqual(self.reports, [{"filled": 3, "skipped": 0, "needs": ["x"]}])
+
+
+class EnvFileTest(unittest.TestCase):
+    def setUp(self):
+        from termux_grok import envfile
+        self.ef = envfile
+        self.d = tempfile.mkdtemp()
+        self.p = os.path.join(self.d, ".env")
+
+    def write(self, text, mode=0o600):
+        with open(self.p, "w") as f:
+            f.write(text)
+        os.chmod(self.p, mode)
+
+    def test_parse(self):
+        v = self.ef.parse("# c\nA=1\nexport B='two words'\nC=\"x # y\"\nD=plain # note\nbad line\n1X=no\nE=\n")
+        self.assertEqual(v, {"A": "1", "B": "two words", "C": "x # y", "D": "plain", "E": ""})
+
+    def test_sets_only_missing_and_non_empty(self):
+        self.write("XAI_API_KEY=fromfile\nXAI_MODEL=m\nGMAIL_ADDRESS=\n")
+        env = {"XAI_MODEL": "already"}
+        warns = []
+        names = self.ef.load(env, [self.p], warns.append)
+        self.assertEqual(names, ["XAI_API_KEY"])
+        self.assertEqual(env, {"XAI_MODEL": "already", "XAI_API_KEY": "fromfile"})
+        self.assertEqual(warns, [])
+
+    def test_world_or_group_readable_is_refused_without_printing_values(self):
+        for mode in (0o644, 0o640, 0o604):
+            self.write("XAI_API_KEY=secretvalue123\n", mode)
+            env, warns = {}, []
+            self.assertEqual(self.ef.load(env, [self.p], warns.append), [])
+            self.assertEqual(env, {})
+            self.assertEqual(len(warns), 1)
+            self.assertIn("chmod 600", warns[0])
+            self.assertNotIn("secretvalue123", warns[0])
+
+    def test_first_existing_file_only_and_order(self):
+        a, b = os.path.join(self.d, "a"), os.path.join(self.d, "b")
+        for p, v in ((a, "XAI_API_KEY=from_a\n"), (b, "XAI_API_KEY=from_b\nOTHER=b\n")):
+            with open(p, "w") as f:
+                f.write(v)
+            os.chmod(p, 0o600)
+        env = {}
+        self.ef.load(env, [os.path.join(self.d, "missing"), a, b], lambda s: None)
+        self.assertEqual(env, {"XAI_API_KEY": "from_a"})
+
+    def test_candidates_order(self):
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_DIR": "/opt/tg"}):
+            c = self.ef.candidates()
+        self.assertEqual(c[0], "/opt/tg/.env")
+        self.assertEqual(c[-1], os.path.join(os.path.expanduser("~"), "termux-grok-kit", ".env"))
+        self.assertIn(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(self.ef.__file__))), ".env"), c)
+
+    def test_opt_out(self):
+        self.write("XAI_API_KEY=x\n")
+        env = {"TERMUX_GROK_NO_DOTENV": "1"}
+        self.assertEqual(self.ef.load(env, [self.p]), [])
+        self.assertNotIn("XAI_API_KEY", env)
+
+    def test_cli_loads_env_for_every_command_and_never_prints_it(self):
+        from termux_grok import cli
+        self.write("XAI_API_KEY=secretvalue123\n")
+        seen = {}
+
+        def fake_fn(a):
+            seen["key"] = os.environ.get("XAI_API_KEY")
+            return 0
+        parser = cli.build_parser()
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_DIR": self.d, "HOME": self.d}, clear=False), \
+                mock.patch.object(cli, "build_parser") as bp, redirect_stderr(io.StringIO()) as err, \
+                redirect_stdout(io.StringIO()) as out:
+            os.environ.pop("XAI_API_KEY", None)
+            os.environ.pop("TERMUX_GROK_NO_DOTENV", None)
+            ns = parser.parse_args(["ntp"])
+            ns.fn = fake_fn
+            bp.return_value.parse_args.return_value = ns
+            try:
+                self.assertEqual(cli.main(["ntp"]), 0)
+            finally:
+                os.environ.pop("XAI_API_KEY", None)
+        self.assertEqual(seen["key"], "secretvalue123")
+        self.assertNotIn("secretvalue123", err.getvalue() + out.getvalue())
+
+    def test_form_serve_without_key_says_where_to_put_it(self):
+        from termux_grok import cli
+        with mock.patch.dict(os.environ, {"TERMUX_GROK_NO_DOTENV": "1", "TERMUX_GROK_FORM_CONFIG": os.path.join(self.d, "f.json")}), \
+                redirect_stderr(io.StringIO()):
+            os.environ.pop("XAI_API_KEY", None)
+            form.load_config(create=True)
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["form", "serve", "--yes"])
+        self.assertIn("XAI_API_KEY is not set", str(cm.exception))
+        self.assertIn(".env", str(cm.exception))
 
 
 class IdleTest(unittest.TestCase):

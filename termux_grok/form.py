@@ -29,11 +29,12 @@ import unicodedata
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 CONFIG_PATH = "~/.config/termux-grok/form.json"
 BOOKMARKLET_PATH = "~/.config/termux-grok/bookmarklet.txt"
 DEFAULT_PORT = 8765
+BOOKMARK_LIMIT = 2000   # Brave on Android cuts a bookmark URL at 5,000; keep well under
 MAX_BODY = 1_000_000
 MAX_FIELDS = 150
 REF_RE = re.compile(r"^f\d{1,5}$")
@@ -117,13 +118,49 @@ def minify(js: str) -> str:
     return "\n".join(lines)
 
 
-def build_bookmarklet(token: str, port: int, js: str | None = None) -> str:
+def _check_token(token: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", token or ""):
         raise ValueError("bad token")
+
+
+def page_js(token: str, port: int, js: str | None = None) -> str:
+    """The full in-page program (reader + filler + overlay) with the port / token it needs,
+    as ASCII. `form serve` serves exactly this at /tgfill.js; `--full` inlines it."""
+    _check_token(token)
     core = minify(ascii_js(js if js is not None else js_source()))
     cfg = json.dumps({"port": int(port), "token": token})
-    code = f"(function(){{{core}\nTG.run({cfg});}})();void 0"
-    return "javascript:" + quote(code, safe="!'()*-._~;:,/?=&+$@[]{}")
+    return f"(function(){{{core}\nTG.run({cfg});}})();void 0"
+
+
+_URL_SAFE = "!'()*-._~;:,/?=&+$@[]{}"
+
+
+def build_bookmarklet(token: str, port: int, js: str | None = None) -> str:
+    """The old, full inline bookmarklet (about 29,000 characters). Brave on Android cuts a bookmark
+    URL at 5,000 characters, so this is only for `form bookmarklet --full`."""
+    return "javascript:" + quote(page_js(token, port, js), safe=_URL_SAFE)
+
+
+LOADER_WARN = "termux-grok: cannot load the form code. Is termux-grok form serve running? Is this bookmark current? Some sites block bookmarklets: use screen do."
+
+# fetch + new Function first (needs connect-src and unsafe-eval), then a <script src> (needs script-src),
+# then an alert. Code that fails inside new Function() is not run a second time through the script tag.
+LOADER_JS = (
+    "(function(){var P=%(port)d,T='%(token)s',U='http://127.0.0.1:'+P+'/tgfill.js',d=document;"
+    "function S(){var s=d.createElement('script');s.src=U+'?t='+T;"
+    "s.onerror=function(){alert('%(msg)s')};d.documentElement.appendChild(s)}"
+    "try{fetch(U,{headers:{'X-TG-Token':T},credentials:'omit',cache:'no-store',targetAddressSpace:'loopback'})"
+    ".then(function(r){if(!r.ok)throw 0;return r.text()})"
+    ".then(function(c){var f;try{f=new Function(c)}catch(e){S();return}f()},S)}catch(e){S()}})();void 0"
+)
+
+
+def build_loader(token: str, port: int) -> str:
+    """A short bookmarklet (about 700 characters) that fetches the full code from `form serve`
+    with the token and runs it."""
+    _check_token(token)
+    code = LOADER_JS % {"port": int(port), "token": token, "msg": LOADER_WARN}
+    return "javascript:" + quote(code, safe=_URL_SAFE)
 
 
 # ---------------------------------------------------------------------------- schema
@@ -443,6 +480,7 @@ class FormServer(ThreadingHTTPServer):
         self.on_report = on_report or (lambda r: None)
         self.log = log or (lambda s: print(s, file=sys.stderr, flush=True))
         self.busy = threading.Lock()
+        self._script: str | None = None
         self.last_activity = time.monotonic()
         super().__init__((host, port), _Handler)
         self.port = self.server_address[1]
@@ -460,7 +498,7 @@ class _Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         self.send_header("Access-Control-Allow-Origin", origin if origin else "*")
         self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-TG-Token")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "600")
@@ -486,8 +524,32 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _token_ok(self, tok: str) -> bool:
+        return hmac.compare_digest((tok or "").encode(), self.server.token.encode())
+
     def do_GET(self):
-        self._json(404 if self._host_ok() else 403, {"error": "use POST"})
+        """GET /tgfill.js: the in-page program, only with a valid token (header X-TG-Token, or ?t=
+        for a <script src> that cannot set headers)."""
+        if not self._host_ok():
+            return self._json(403, {"error": "bad host"})
+        u = urlsplit(self.path)
+        if u.path != "/tgfill.js":
+            return self._json(404, {"error": "use POST"})
+        tok = self.headers.get("X-TG-Token") or (parse_qs(u.query).get("t") or [""])[0]
+        if not self._token_ok(tok):
+            return self._json(401, {"error": "bad token"})
+        self.server.last_activity = time.monotonic()
+        if self.server._script is None:
+            self.server._script = page_js(self.server.token, self.server.port)
+        body = self.server._script.encode("ascii")
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "application/javascript; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         if not self._host_ok():
@@ -496,7 +558,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path not in ("/v1/map", "/v1/report"):
             return self._json(404, {"error": "not found"})
         tok = self.headers.get("X-TG-Token") or ""
-        if not hmac.compare_digest(tok.encode(), self.server.token.encode()):
+        if not self._token_ok(tok):
             return self._json(401, {"error": "bad token"})
         self.server.last_activity = time.monotonic()
         if "application/json" not in (self.headers.get("Content-Type") or ""):

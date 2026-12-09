@@ -33,6 +33,7 @@ jobs:
           python -m termux_grok screen do --help
           python -m termux_grok form --help
           python -m termux_grok form serve --help
+          python -m termux_grok form bookmarklet --help
       - name: Wheel contains the bookmarklet JS
         run: |
           python -m pip wheel --no-deps -w wheel-check .
