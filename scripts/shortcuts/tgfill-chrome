@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux:Widget shortcut: start `form serve` (Chrome) and skip the "Continue? [y/N]"
+# privacy prompt. The privacy notice is still printed; using this shortcut means you agree to it.
+# Tip: to always use one profile, add --profile NAME (edit the copy in ~/.shortcuts).
+cd "${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}" || exit 1
+termux-wake-lock 2>/dev/null
+python -m termux_grok form serve --yes "$@"
+termux-wake-unlock 2>/dev/null

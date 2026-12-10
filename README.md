@@ -84,6 +84,21 @@ The first time, Brave may ask to let the site **see text and images copied to th
 
 **Known limits:** fields in cross-origin iframes or closed shadow DOM are not seen; custom widgets that are not real inputs (a styled dropdown made of `<div>`s) are not filled; the token is visible to the page's own scripts while the bookmarklet runs, so a hostile page could reuse it while `form serve` runs (it would only get your profile values that fit its form – what filling its form gives it anyway); rotate the token if in doubt; a value Grok reformats beyond what the check accepts (for example romaji of a name the profile has only in kana) is rejected and listed under *Needs you*; the fixture form and the jsdom tests are synthetic.
 
+#### Termux:Widget: start `form serve` / `form clip` with one tap (v0.2.3)
+
+With the Termux:Widget add-on, a home-screen widget can start the server without opening Termux and typing.
+
+```sh
+bash scripts/install-shortcuts.sh        # copies scripts/shortcuts/tgfill-* to ~/.shortcuts and makes them executable
+```
+
+`install-shortcuts.sh` does not overwrite existing shortcuts: it says *kept* and leaves them alone. `bash scripts/install-shortcuts.sh --force` replaces them and saves the old copy as `NAME.bak-<time>`. Afterwards refresh Termux:Widget (long-press the widget on the home screen and update it, or remove it and add it again).
+
+* **tgfill-chrome** runs `python -m termux_grok form serve --yes` (it also takes a Termux wake lock while it runs).
+* **tgfill-brave** runs `python -m termux_grok form clip --yes`.
+
+`--yes` skips the `Continue? [y/N]` question of the privacy notice. The notice is still printed in the widget session; using the shortcut means you agree to it. The profile chooser still appears when you have several profiles. To always use one profile, edit the copy in `~/.shortcuts` and add `--profile NAME` after `--yes`. The checkout is found at `$TERMUX_GROK_DIR`, else `~/termux-grok-kit`.
+
 ## Fallback: `screen do`
 
 ```sh
@@ -499,6 +514,21 @@ termux-grok form clip             # プロフィールを選び、確認。署�
 * **クリップボードのプライバシー:** クリップボードモードでは、フォームのデータ（ラベルと現在の値、パスワードなし）と、その後に対応付け（そのフォーム用のプロフィールの値）がクリップボードに入ります。ほかのものをコピーするまで、クリップボードを読めるアプリからは見えます。
 
 **既知の制限**: 別オリジンの iframe や closed shadow DOM の中の欄は見えません。本物の入力欄でない独自部品（`<div>` で作ったプルダウンなど）には入力できません。ブックマークレットの実行中はトークンがページのスクリプトから見えるため、悪意あるページが `form serve` の起動中にそれを再利用できる可能性があります（得られるのはそのページのフォームに合うプロフィール値で、フォームを入力すれば渡る情報と同じです）。気になる場合は `--rotate` してください。Grok が検査で認められない形に変えた値（プロフィールにかなしかない名前のローマ字など）は拒否され「要対応」に出ます。テスト用フォームと jsdom のテストは合成データです。
+
+#### Termux:Widget: `form serve` / `form clip` をワンタップで起動（v0.2.3）
+
+Termux:Widget アドオンを入れると、Termux を開いて入力しなくても、ホーム画面のウィジェットからサーバーを起動できます。
+
+```sh
+bash scripts/install-shortcuts.sh        # scripts/shortcuts/tgfill-* を ~/.shortcuts にコピーして実行可能にする
+```
+
+`install-shortcuts.sh` は既存のショートカットを上書きしません（*kept* と表示してそのまま残します）。`bash scripts/install-shortcuts.sh --force` で置き換え、古いものは `名前.bak-<日時>` に退避します。入れたあとは Termux:Widget を更新してください（ホーム画面のウィジェットを長押しして更新するか、置き直す）。
+
+* **tgfill-chrome**（Chrome 用）: `python -m termux_grok form serve --yes` を実行します（動いている間は Termux の wake lock も取ります）。
+* **tgfill-brave**（Brave 用）: `python -m termux_grok form clip --yes` を実行します。
+
+`--yes` はプライバシー通知の `Continue? [y/N]` の質問だけを省きます。通知そのものはウィジェットの画面に表示され、ショートカットを使うことで同意したことになります。プロフィールが複数あれば選択画面はそのまま出ます。いつも同じプロフィールを使うなら、`~/.shortcuts` のコピーを編集して `--yes` の後ろに `--profile 名前` を足してください。リポジトリは `$TERMUX_GROK_DIR`、なければ `~/termux-grok-kit` から探します。
 
 ### 予備: `screen do`
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.3
+
+- **Termux:Widget shortcuts for the bookmarklet form fill.** `scripts/shortcuts/tgfill-chrome` starts `form serve --yes` (with a Termux wake lock) and `scripts/shortcuts/tgfill-brave` starts `form clip --yes`, so the server starts with one tap from the home screen. Extra arguments are passed on (for example `--profile NAME`).
+- **`scripts/install-shortcuts.sh`** copies them into `~/.shortcuts` and makes them executable. Existing files are kept (it says so) unless `--force`, which saves the old copy as `NAME.bak-<time>`.
+- `--yes` only skips the `Continue? [y/N]` question; the privacy notice is still printed, and using the shortcut means you agree to it.
+- README (EN / JA): new *Termux:Widget* section. Tests for the shortcuts, the installer and the `--yes` / `--profile` flags of `form serve` / `form clip`.
+
 ## v0.2.2
 
 Fixes after the v0.2.1 phone test: Chrome works once the local-network permission is allowed; Brave cannot reach localhost from a page, so it gets a clipboard mode.
