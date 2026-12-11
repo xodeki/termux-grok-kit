@@ -418,6 +418,17 @@ python -m termux_grok screen --image shot.png --yes --prompt "What is on this sc
 - Voice goals through Termux:API speech-to-text.
 - More recorded-transcript tests and an optional PyPI / Termux package.
 
+### Roadmap / Future ideas
+
+Possible ideas for `form`, not plans or promises:
+
+- **Marketplace listing assist:** pick one row from your own inventory CSV; Grok maps the title, description, category, condition and price into a listing form. Text only at first (photos are picked by hand); you always press the submit button yourself. No bulk or serial listing.
+- **Contact / support / return-request forms:** turn a short note (order number and what happened) into a polite message, and fill it together with the order number and contact fields.
+- **Personal expense / household-budget logging:** split pasted order-confirmation text into date, item, amount and category, and fill your own form or admin page.
+- **Blog / shop CMS drafts:** fill the title, tags and description from a memo or a CSV row, as a draft only.
+
+All of these reuse the existing pipeline: Grok returns only a JSON mapping, the fixed tested JS fills the fields, nothing is ever submitted automatically, and password lines are never sent.
+
 ## Security / privacy notes
 
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
@@ -743,6 +754,17 @@ total 8.37s
 - アップロード前に、指定領域を端末内でぼかす/隠す。
 - Termux:API の音声認識で指示を声で入力する。
 - 実記録に基づくテストの追加、PyPI / Termux パッケージ化（任意）。
+
+#### 今後の予定
+
+`form` の活用アイデアです。予定や約束ではなく、今後考えられる使い方の例です。
+
+- **出品フォームの入力補助:** 自分の在庫 CSV から 1 行を選び、Grok がタイトル・説明文・カテゴリ・状態・価格を出品フォームに対応付けます。最初はテキストのみ（写真は自分で選ぶ）。送信ボタンは必ず自分で押します。まとめての連続出品はしません。
+- **問い合わせ・サポート・返品依頼のフォーム:** 短いメモ（注文番号と状況）から丁寧な文面を作り、注文番号や連絡先の欄と一緒に入力します。
+- **個人の支出・家計簿の記録:** 貼り付けた注文確認のテキストを日付・品目・金額・カテゴリに分け、自分のフォームや管理ページに入力します。
+- **ブログやショップの CMS の下書き:** メモや CSV の 1 行から、タイトル・タグ・説明文を下書きとして入力します。
+
+どれも今の仕組みをそのまま使います。Grok は JSON の対応表だけを返し、テスト済みの固定 JS が欄に入力し、自動で送信することはなく、パスワードの行は送信しません。
 
 ### Grok API の使い方
 
