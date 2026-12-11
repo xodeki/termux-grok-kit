@@ -8,7 +8,7 @@
 
 Small, dependency-free Python tools for **Termux on Android**, built around the **Grok API (api.x.ai)**.
 
-- **`form`** (new in v0.2.0) – fill the web form you are looking at in Brave / Chrome with one tap: a bookmarklet reads the form, Grok maps your profile to its fields (JSON only, checked on the phone), tested code fills the page. Never submits. [Details below.](#headline-v020-form--fill-a-web-form-in-brave--chrome-with-one-tap)
+- **`form`** (new in v0.2.0) – fill the web form you are looking at in Chrome, Firefox or Brave on Android with one tap: a bookmarklet reads the form, Grok maps your profile to its fields (JSON only, checked on the phone), tested code fills the page. Never submits. [Details below.](#headline-v020-form--fill-a-web-form-in-chrome--firefox--brave-with-one-tap)
 - `screen do "<goal>"` – the fallback for apps and pages a bookmarklet cannot reach: a screenshot-driven phone agent powered by **Grok vision**: it looks at the screen, asks Grok for the next action as strict JSON, runs it with `input` through Shizuku/`rish`, and repeats. It stops and asks y/N before anything that submits, sends or buys. [Details below.](#fallback-screen-do)
 - `otp` – wait for a one-time code that arrives in *your own* mailbox (IMAP), then print / copy / type it. Runs 100% locally.
 - `triage` – classify and summarise your recent e-mails with **Grok** (Responses API). One-time codes and other long numbers are masked on-device before anything is sent.
@@ -19,7 +19,7 @@ Pure standard library (Python ≥ 3.9). No scraping, no bypassing of any site's 
 
 > English first, 日本語は [下](#日本語) にあります。
 
-## Headline (v0.2.0): `form` – fill a web form in Brave / Chrome with one tap
+## Headline (v0.2.0): `form` – fill a web form in Chrome / Firefox / Brave with one tap
 
 A **bookmarklet** reads the form on the page you are looking at, `termux-grok` on the same phone asks **Grok** which profile value goes into which field, and the bookmarklet fills the page. Grok only answers a JSON mapping `{field → value | option | tick}`; it never writes code. The code that runs in the page is fixed, lives in [`termux_grok/js/form_core.js`](termux_grok/js/form_core.js) and is tested in CI.
 
@@ -76,6 +76,7 @@ The first time, Brave may ask to let the site **see text and images copied to th
 * **When the loader fails** it shows a panel listing each step that failed and why: `fetch: HTTP 401 (token mismatch: make the bookmarklet again)`, `fetch: TypeError: Failed to fetch (blocked before termux-grok, or serve not running)`, `CSP blocked connect-src`, `script tag: load error`, `eval: EvalError`, `inline script: blocked`, `clipboard: no signed code (in Termux: termux-grok form clip)`, `clipboard: bad signature, not run (N chars)`, `bridge: popup blocked` – with the next step: the overlay tip, the Chrome permission, the Brave clipboard flow, or `screen do`.
 * **Chrome on Android – works (phone-tested).** Local Network Access (Chrome 142+; the permission covers `fetch`, subresources and subframes) asks once per site: *"… wants to access devices on your local network"*. Android blocks that dialog while an app draws over the screen, which looked like "nothing happens" in the v0.2.1 test. `127.0.0.1` counts as potentially trustworthy, so `http://127.0.0.1` from an `https://` page is not mixed content; the prompt appears only on `https://` pages. `form serve` also answers the Private Network Access preflight (`Access-Control-Allow-Private-Network: true`).
 * **Brave on Android – localhost from a page does not work (phone-tested, also with Shields off); use `form clip`.** What we found, without a phone to check each point: Brave's own filter list (`brave-specific.txt`) has `||127.0.0.1^$third-party` and `||localhost^$third-party` rules that silently block a public site's requests to localhost; Brave's blog (2023) said Android users can allow sites under **Settings > Site settings > Localhost Access**, and only sites on a Brave list prompt; Brave 1.88 moves localhost permission to Chromium's Local Network Access. The Shields toggle is the lion icon in the address bar → *Shields are UP for this site* (Brave Help Center wording; on the phone the user turned it off and requests still failed). A top-level Brave tab to `http://127.0.0.1:PORT/…` does load. We do not give click paths beyond these names because we could not verify them on the current Android release.
+* **Firefox on Android – works (phone-tested, v0.2.4).** The form fill worked on a phone in Firefox for Android, including a registration page with a strict Content-Security-Policy (no `unsafe-eval`, `127.0.0.1` not allowed). Chrome on that strict-CSP page has only been tested in headless Chrome on a computer, not on a phone. We have not checked Firefox on every other kind of page.
 * **Overlay apps:** Android refuses permission dialogs (local network, clipboard) while another app draws on top. Close the bubble / overlay, tap again, Allow.
 * **Starting a bookmarklet on Android:** only from the address bar suggestion (type its name). Opening it from the bookmarks list loads it without the page; pasting `javascript:` into the address bar drops the `javascript:` part.
 * **The loader** tries, in order: (1) `fetch` of `http://127.0.0.1:PORT/tgfill.js` with the token in a header, run with `new Function` (or, if the page forbids eval, as an inline `<script>`); (1b) if the fetch fails: signed code from the clipboard; (2) `<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">`; (3) the failure panel with **Paste code**, **Bridge tab**, **Close**. `/tgfill.js` is served only with a valid token.
@@ -436,7 +437,7 @@ All of these reuse the existing pipeline: Grok returns only a JSON mapping, the 
 * Secrets only come from environment variables or a `0600` accounts file; `.env` is git-ignored.
 * Mail is opened read-only and never marked as read.
 * Only use this with mailboxes you own. Do not use it to circumvent a service's authentication or purchase limits.
-* `form` sends your selected profile text (without password lines) and the form's labels / options / current values to api.x.ai, once per tap; the local server is 127.0.0.1-only and token-protected. See [Safety](#headline-v020-form--fill-a-web-form-in-brave--chrome-with-one-tap).
+* `form` sends your selected profile text (without password lines) and the form's labels / options / current values to api.x.ai, once per tap; the local server is 127.0.0.1-only and token-protected. See [Safety](#headline-v020-form--fill-a-web-form-in-chrome--firefox--brave-with-one-tap).
 * `screen do` sends a screenshot (and your selected local profile text) on **every step**; the privacy notice appears first. It never submits, sends or buys without a `y/N` from you.
 * A screenshot can contain private information – review before sending. By default `screen` may pick an **old** gallery screenshot (it still asks `y/N` unless `--yes`). It prints the file name and age first, and warns more strongly if the file is older than 10 minutes. Confirm you meant that file, or use `--capture` / `--image`.
 
@@ -454,7 +455,7 @@ MIT
 
 Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開発者向けツール集です。標準ライブラリのみで動作します。
 
-- **`form`**（v0.2.0 の新機能）– Brave / Chrome で表示中のフォームをワンタップで入力。ブックマークレットがフォームを読み、Grok がプロフィールを各欄に対応付け（JSON のみ、スマホ側で検査）、テスト済みのコードがページに入力します。送信はしません。[詳細は下](#ヘッドライン-v020-form--brave--chrome-のフォームをワンタップで入力)
+- **`form`**（v0.2.0 の新機能）– Chrome / Firefox / Brave で表示中のフォームをワンタップで入力。ブックマークレットがフォームを読み、Grok がプロフィールを各欄に対応付け（JSON のみ、スマホ側で検査）、テスト済みのコードがページに入力します。送信はしません。[詳細は下](#ヘッドライン-v020-form--chrome--firefox--brave-のフォームをワンタップで入力)
 - `screen do "<指示>"` – ブックマークレットが届かないアプリやページ向けの予備。**Grok のビジョン**で動くスクリーンショット駆動のスマホエージェント。画面を見て、次の操作を厳密なJSONでGrokに決めてもらい、Shizuku/`rish` の `input` で実行し、これを繰り返します。送信・購入などの前には必ず y/N で止まります。[詳細は下](#予備-screen-do)
 - `otp` – **自分の**メールボックスに届くワンタイムコードをIMAPで待ち受け、表示・コピー・入力します（処理はすべて端末内）。
 - `triage` – 直近のメールを **Grok** で分類・要約します。ワンタイムコードなど4桁以上の数字は、送信前に端末上で `####` に置き換えます。
@@ -463,7 +464,7 @@ Termux（Android）で動く、**Grok API (api.x.ai)** を使った小さな開�
 
 サイト側の保護の回避は行いません。送信・購入は、あなたが `y/N` で明示的に許可しない限り実行されません。
 
-### ヘッドライン (v0.2.0): `form` – Brave / Chrome のフォームをワンタップで入力
+### ヘッドライン (v0.2.0): `form` – Chrome / Firefox / Brave のフォームをワンタップで入力
 
 **ブックマークレット**が表示中のページのフォームを読み取り、同じスマホの `termux-grok` が **Grok** に「どのプロフィール値をどの欄に入れるか」を聞き、ブックマークレットがページに入力します。Grok が返すのは JSON の対応表 `{欄 → 値 | 選択肢 | チェック}` だけで、コードは書きません。ページ内で動くコードは固定で、[`termux_grok/js/form_core.js`](termux_grok/js/form_core.js) にあり、CI でテストしています。
 
@@ -520,6 +521,7 @@ termux-grok form clip             # プロフィールを選び、確認。署�
 * **ローダーが失敗すると**、失敗した手順と理由を並べたパネルを出します: `fetch: HTTP 401 (token mismatch: make the bookmarklet again)`、`fetch: TypeError: Failed to fetch (blocked before termux-grok, or serve not running)`、`CSP blocked connect-src`、`script tag: load error`、`eval: EvalError`、`inline script: blocked`、`clipboard: no signed code (in Termux: termux-grok form clip)`、`clipboard: bad signature, not run (N chars)`、`bridge: popup blocked`。あわせて次にすること（オーバーレイの注意、Chrome の許可、Brave のクリップボード手順、`screen do`）を表示します。
 * **Android の Chrome – 動きます（実機で確認）。** Local Network Access（Chrome 142 以降。`fetch`・サブリソース・サブフレームが対象）がサイトごとに一度「ローカル ネットワーク上のデバイスへのアクセス」を確認します。ほかのアプリが画面の上に表示していると Android がこのダイアログを止めるため、v0.2.1 のテストでは「何も起きない」ように見えました。`127.0.0.1` は安全な送信先として扱われるので、`https://` ページから `http://127.0.0.1` を読んでも混在コンテンツになりません。確認は `https://` ページでだけ出ます。Private Network Access の事前確認（`Access-Control-Allow-Private-Network: true`）にも応答します。
 * **Android の Brave – ページから localhost には届きません（実機で確認、Shields オフでも同じ）。`form clip` を使ってください。** 調べたこと（スマホで1つずつは確認できていません）: Brave 独自のフィルターリスト（`brave-specific.txt`）に `||127.0.0.1^$third-party`、`||localhost^$third-party` のルールがあり、公開サイトから localhost へのリクエストを黙って止めます。Brave のブログ（2023年）には、Android では **Settings > Site settings > Localhost Access** でサイトを許可できること、確認が出るのは Brave のリストにあるサイトだけであることが書かれています。Brave 1.88 で localhost の許可は Chromium の Local Network Access に移ります。Shields の切り替えはアドレスバーのライオンのアイコン → *Shields are UP for this site*（Brave ヘルプセンターの表記。実機でオフにしてもリクエストは失敗しました）。Brave のタブで直接 `http://127.0.0.1:PORT/…` を開くと読み込めます。現在の Android 版で確認できないため、これ以上の操作手順は書きません。
+* **Android の Firefox – 動きます（実機で確認、v0.2.4）。** Firefox for Android で、厳しい Content-Security-Policy（`unsafe-eval` なし、`127.0.0.1` 不許可）の会員登録ページを含め、フォーム入力が動くことを実機で確認しました。同じような厳しい CSP のページでの Chrome は、パソコンのヘッドレス Chrome での確認だけで、実機では確認していません。ほかの種類のページでの Firefox の動作は、まだすべて確認したわけではありません。
 * **オーバーレイのアプリ:** ほかのアプリが上に表示している間、Android は許可のダイアログ（ローカル ネットワーク、クリップボード）を拒否します。バブル / オーバーレイを閉じ、もう一度タップして許可してください。
 * **Android でのブックマークレットの起動**: アドレスバーで名前を入力して出る候補からのみ。ブックマーク一覧から開くとページと切り離されて動かず、`javascript:` をアドレスバーに貼ると `javascript:` の部分が消えます。
 * **ローダー**は次の順に試します。①トークンをヘッダーに付けて `http://127.0.0.1:PORT/tgfill.js` を `fetch` し `new Function` で実行（ページが eval を禁止していればインライン `<script>` で実行） → ①b fetch が失敗したらクリップボードの署名付きコード → ②`<script src="http://127.0.0.1:PORT/tgfill.js?t=TOKEN">` → ③失敗パネル（**Paste code**、**Bridge tab**、**Close**）。`/tgfill.js` は正しいトークンがあるときだけ配信します。

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Docs: README (EN / JA) lists Firefox for Android as a supported browser for `form`; it was confirmed working on a phone with v0.2.4, including a strict-CSP registration page.
+
 ## v0.2.4
 
 Strict-CSP sites: a page whose Content-Security-Policy has no `unsafe-eval` and does not allow `127.0.0.1` (for example `default-src 'self' 'unsafe-inline' <hosts>`) stopped every v0.2.3 path. Reproduced in headless Chrome with such a header.
