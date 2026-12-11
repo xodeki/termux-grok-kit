@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.4
+
+Strict-CSP sites: a page whose Content-Security-Policy has no `unsafe-eval` and does not allow `127.0.0.1` (for example `default-src 'self' 'unsafe-inline' <hosts>`) stopped every v0.2.3 path. Reproduced in headless Chrome with such a header.
+
+- **The loader runs the code as an inline `<script>` when `new Function` is blocked.** Only `'unsafe-inline'` is needed. Before, a CSP without `unsafe-eval` ended in *This site blocks eval: use screen do*, also after the **Bridge tab** had delivered the code. The injected text holds the code only (no token); `window.__tgB` / `__tgR` are removed right after. If inline scripts are refused too, the panel says `inline script: blocked` and *use screen do*.
+- **Bridge tab is the way in on such sites.** When the CSP blocks the fetch (`CSP blocked connect-src` / `default-src`), the panel says *This site's CSP blocks localhost: tap Bridge tab*, shows that button first and leaves out the Brave and permission advice. The second tab (not restricted by the page's CSP) hands the code over with `postMessage`; the form → Grok → mapping requests go through it. Same safety rules: Grok returns only a JSON mapping, the tested fixed code fills, nothing is submitted, consent boxes and passwords are left to you.
+- **Paste code uses a text box instead of `prompt()`** when the browser does not let the page read the clipboard. A long paste in `prompt()` was cut at about 5,000 characters (the code is about 24,000), so the HMAC check failed. The error now shows the pasted length (`bad signature, not run (5000 chars)`).
+- The loader is about 3,900 characters (about 4,300 as a URL, 4,600 if Brave writes `'` as `%27`): under Brave's 5,000-character limit; the warning threshold is now 4,500.
+- **Update:** `git pull` and make the bookmark again (`termux-grok form bookmarklet`; the token can stay): the change is in the loader, which lives in the bookmark.
+- Tests: jsdom tests for the inline fallback, the strict-CSP bridge flow, the text box and a cut paste; `tests/test_v024.py`.
+
 ## v0.2.3
 
 - **Termux:Widget shortcuts for the bookmarklet form fill.** `scripts/shortcuts/tgfill-chrome` starts `form serve --yes` (with a Termux wake lock) and `scripts/shortcuts/tgfill-brave` starts `form clip --yes`, so the server starts with one tap from the home screen. Extra arguments are passed on (for example `--profile NAME`).

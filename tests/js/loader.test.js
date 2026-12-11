@@ -1,6 +1,8 @@
 // The bookmarklet loader, end to end against the real `form serve` handler (tests/js/serve_helper.py):
 // fetch + new Function; the <script src> fallback; a panel that names the failed step; the bridge tab
 // (http://127.0.0.1:PORT/bridge, real page from the server) and the signed "Paste code" route.
+// v0.2.4: strict-CSP pages (no eval, no request to 127.0.0.1, inline scripts allowed): inline <script> fallback,
+// the bridge tab as the way in, and a text box instead of prompt() for long pastes.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -34,7 +36,7 @@ function py(expr) {
 }
 function loaderFor(token, port) {
   const out = py(`form.build_loader(${JSON.stringify(token)}, ${port})`);
-  assert.ok(out.length < 4000, 'loader length ' + out.length);
+  assert.ok(out.length < 4500, 'loader length ' + out.length);
   return decodeURIComponent(out.slice('javascript:'.length));
 }
 const signed = (token) => py(`form.signed_code(${JSON.stringify(token)})`);
@@ -72,12 +74,17 @@ function page(opts) {
   if (opts.blockEval) {
     w.Function = function () { throw new w.EvalError('Refused to evaluate a string as JavaScript'); };
   }
-  if (opts.blockScript) {
+  if (opts.blockScript || opts.blockInline) {
     const orig = w.document.createElement.bind(w.document);
     w.document.createElement = (t) => {
       const e = orig(t);
       if (String(t).toLowerCase() === 'script') {
-        Object.defineProperty(e, 'src', { set(v) { state.scriptSrc = v; setTimeout(() => e.onerror && e.onerror(new w.Event('error')), 5); }, get() { return state.scriptSrc || ''; } });
+        if (opts.blockScript) {
+          Object.defineProperty(e, 'src', { set(v) { state.scriptSrc = v; setTimeout(() => e.onerror && e.onerror(new w.Event('error')), 5); }, get() { return state.scriptSrc || ''; } });
+        }
+        if (opts.blockInline) {   // CSP without 'unsafe-inline': the code is refused and never runs
+          Object.defineProperty(e, 'textContent', { set(v) { state.inlineRefused = (state.inlineRefused || 0) + 1; }, get() { return ''; } });
+        }
       }
       return e;
     };
@@ -123,12 +130,23 @@ test('fetch + new Function: the whole flow fills the shop form, no panel', async
   assert.match(overlayText(p.w), /Filled \d+/);
 });
 
-test('eval blocked -> <script src> with the token fills the form', async () => {
+test('eval blocked (CSP without unsafe-eval) -> inline <script> runs the fetched code and fills the form', async () => {
   const p = page({ blockEval: true });
   p.w.eval(loaderFor(cfg.token, cfg.port));
-  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'), 'filled through the script tag');
-  assert.match(p.w.document.querySelector('script[src*="tgfill.js"]').src, /^http:\/\/127\.0\.0\.1:\d+\/tgfill\.js\?t=/);
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'), 'filled through an inline script');
+  assert.equal(p.w.document.querySelector('script[src*="tgfill.js"]'), null);   // no second request, no token in a URL
+  assert.equal(p.w.__tgB, undefined);
+  assert.equal(p.w.__tgR, undefined);
   assert.equal(panel(p.w), null);
+});
+
+test('eval and inline scripts blocked -> <script src> with the token fills the form', async () => {
+  const p = page({ blockEval: true, blockInline: true });
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => p.w.document.querySelector('script[src*="tgfill.js"]')), 'inline refused, then script tag');
+  assert.ok(p.state.inlineRefused >= 1);
+  assert.match(p.w.document.querySelector('script[src*="tgfill.js"]').src, /^http:\/\/127\.0\.0\.1:\d+\/tgfill\.js\?t=/);
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'), 'filled through the script tag');
 });
 
 test('wrong token -> panel says HTTP 401 and what to do; no script tag', async () => {
@@ -173,15 +191,69 @@ test('CSP violation events are shown', async () => {
   assert.match(panel(p.w).textContent, /CSP blocked connect-src/);
 });
 
-test('eval and script both blocked -> only "use screen do", no fallbacks that need eval', async () => {
-  const p = page({ blockEval: true, blockScript: true });
+test('eval, inline and script all blocked -> only "use screen do", no fallbacks that need to run code', async () => {
+  const p = page({ blockEval: true, blockScript: true, blockInline: true });
   p.w.eval(loaderFor(cfg.token, cfg.port));
   assert.ok(await until(() => panel(p.w)), 'panel');
   const t = panel(p.w).textContent;
   assert.match(t, /eval: EvalError/);
-  assert.match(t, /This site blocks eval: use screen do/);
+  assert.match(t, /inline script: blocked/);
+  assert.match(t, /Eval and inline scripts are blocked here: use screen do/);
   assert.equal(btn(p.w, 'Bridge tab'), undefined);
   assert.equal(btn(p.w, 'Paste code'), undefined);
+});
+
+// A strict-CSP shop page: default-src 'self' 'unsafe-inline' <hosts> (no 'unsafe-eval', no 127.0.0.1):
+// fetch -> connect-src, <script src> -> script-src-elem, new Function -> unsafe-eval; inline scripts are allowed.
+function strictCsp(p) {
+  for (const dir of ['connect-src', 'script-src-elem']) {
+    const ev = new p.w.Event('securitypolicyviolation');
+    Object.defineProperty(ev, 'violatedDirective', { value: dir });
+    p.w.document.dispatchEvent(ev);
+  }
+}
+
+test('strict CSP: the panel says Bridge tab first; the bridge tab fills the form with the inline code', async () => {
+  const p = page({ blockFetch: true, blockScript: true, blockEval: true });
+  p.state.bridgeHtml = await (await fetch(`http://127.0.0.1:${cfg.port}/bridge`)).text();
+  withClipboard(p, '', true);                                           // readText not allowed (NotAllowedError)
+  p.w.navigator.clipboard.readText = async () => { const e = new Error('no'); e.name = 'NotAllowedError'; throw e; };
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  strictCsp(p);
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  const t = panel(p.w).textContent;
+  assert.match(t, /fetch: TypeError: Failed to fetch/);
+  assert.match(t, /clipboard: cannot read \(NotAllowedError\)/);
+  assert.match(t, /CSP blocked connect-src/);
+  assert.match(t, /CSP blocked script-src-elem/);
+  assert.match(t, /script tag: load error/);
+  assert.match(t, /This site's CSP blocks localhost: tap Bridge tab/);
+  assert.doesNotMatch(t, /Brave \(cannot reach/);
+  const names = [...panel(p.w).querySelectorAll('button')].map((b) => b.textContent);
+  assert.deepEqual(names, ['Bridge tab', 'Paste code', 'Close']);
+  btn(p.w, 'Bridge tab').click();
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎', 6000), 'filled through the bridge, code run as an inline script');
+  await sleep(700);
+  assert.equal(val(p.w, 'tel'), '09012345678');
+  assert.equal(val(p.w, 'pw'), 'hunter2');
+  assert.equal(p.w.document.querySelector('[name=agree]').checked, false);
+  assert.equal(p.w.submits, 0);
+  assert.equal(panel(p.w), null);
+  assert.deepEqual(p.dropped, []);
+  assert.deepEqual(p.fetches, [`http://127.0.0.1:${cfg.port}/tgfill.js`]);   // the page itself never talked to localhost again
+});
+
+test('strict CSP without unsafe-inline: the bridge tab cannot run the code and the panel says so', async () => {
+  const p = page({ blockFetch: true, blockScript: true, blockEval: true, blockInline: true });
+  p.state.bridgeHtml = await (await fetch(`http://127.0.0.1:${cfg.port}/bridge`)).text();
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  strictCsp(p);
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  btn(p.w, 'Bridge tab').click();                                       // the code arrives, but nothing can run it
+  assert.ok(await until(() => /inline script: blocked/.test(panel(p.w).textContent)), 'said in the panel');
+  assert.match(panel(p.w).textContent, /Eval and inline scripts are blocked here: use screen do/);
+  assert.ok(!btn(p.w, 'Bridge tab') && !btn(p.w, 'Paste code'));
+  assert.equal(val(p.w, 'name'), '');
 });
 
 test('bridge tab: the page cannot reach 127.0.0.1 at all, the form is still filled', async () => {
@@ -349,15 +421,49 @@ test('Paste code: a changed byte, another token or other text is never run', asy
   }
 });
 
-test('Paste code: without clipboard read access it asks with prompt()', async () => {
+test('Paste code: without clipboard read access a text box takes the paste (prompt() would cut long text)', async () => {
   const p = page({ blockFetch: true, blockScript: true });
   withClipboard(p, '', true);
   const code = signed(cfg.token);
-  p.w.prompt = () => code;
+  assert.ok(code.length > 20000, 'the real code is long: ' + code.length);
+  let prompts = 0;
+  p.w.prompt = () => { prompts++; return code.slice(0, 5000); };         // what a cut-off prompt would return
   p.w.eval(loaderFor(cfg.token, cfg.port));
   assert.ok(await until(() => panel(p.w)), 'panel');
   btn(p.w, 'Paste code').click();
-  assert.ok(await until(() => /form data copied|copy \/ paste mode/.test(overlayText(p.w))));
+  assert.ok(await until(() => panel(p.w).querySelector('textarea')), 'a text box, not prompt()');
+  const box = panel(p.w).querySelector('textarea');
+  assert.equal(prompts, 0);
+  box.value = code;
+  btn(p.w, 'Run').click();
+  assert.ok(await until(() => /form data copied|copy \/ paste mode|Read \d+ field/.test(overlayText(p.w))));
+  assert.equal(panel(p.w), null);
+});
+
+test('Paste code: a paste that was cut short is refused and the panel says how long it was', async () => {
+  const p = page({ blockFetch: true, blockScript: true });
+  withClipboard(p, '', true);
+  const code = signed(cfg.token);
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  btn(p.w, 'Paste code').click();
+  assert.ok(await until(() => panel(p.w).querySelector('textarea')), 'text box');
+  panel(p.w).querySelector('textarea').value = code.slice(0, 5000);
+  btn(p.w, 'Run').click();
+  assert.ok(await until(() => /bad signature, not run \(5000 chars\)/.test(panel(p.w).textContent)));
+  assert.equal(p.w.document.getElementById('termux-grok-overlay'), null);
+});
+
+test('Paste code via the text box also works when eval is blocked (inline script)', async () => {
+  const p = page({ blockFetch: true, blockScript: true, blockEval: true });
+  withClipboard(p, '', true);
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  btn(p.w, 'Paste code').click();
+  assert.ok(await until(() => panel(p.w).querySelector('textarea')), 'text box');
+  panel(p.w).querySelector('textarea').value = signed(cfg.token);
+  btn(p.w, 'Run').click();
+  assert.ok(await until(() => /form data copied|copy \/ paste mode|Read \d+ field/.test(overlayText(p.w))));
   assert.equal(panel(p.w), null);
 });
 

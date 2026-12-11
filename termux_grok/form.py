@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 CONFIG_PATH = "~/.config/termux-grok/form.json"
 BOOKMARKLET_PATH = "~/.config/termux-grok/bookmarklet.txt"
 DEFAULT_PORT = 8765
-BOOKMARK_LIMIT = 4000   # Brave on Android cuts a bookmark URL at 5,000 (and may write ' as %27); keep under
+BOOKMARK_LIMIT = 4500   # Brave on Android cuts a bookmark URL at 5,000 (and may write ' as %27, +2 each); keep under
 MAX_BODY = 1_000_000
 MAX_FIELDS = 150
 REF_RE = re.compile(r"^f\d{1,5}$")

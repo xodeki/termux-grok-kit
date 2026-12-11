@@ -550,7 +550,7 @@ def cmd_form_bookmarklet(a) -> int:
         err("The loader fetches the full code from `termux-grok form serve` each time you tap it, so `form serve` "
             "must be running, and a `git pull` needs no new bookmark (only a new token or port does). If the page "
             "cannot reach 127.0.0.1, its panel says why and offers 'Bridge tab' and 'Paste code' "
-            "(after `termux-grok form copy-code`).")
+            "(after `termux-grok form copy-code`). On sites with a strict CSP use Bridge tab.")
     err(f"""
 Register it in Brave (or Chrome), or replace the URL of the old bookmark:
   1. Open any page, tap the star / "Add bookmark" (Brave: ⋮ menu -> ☆).
