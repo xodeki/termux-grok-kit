@@ -237,3 +237,103 @@ test('token mismatch is reported, nothing is filled', async () => {
   assert.match(w.document.getElementById('termux-grok-overlay').shadowRoot.textContent, /token does not match/);
   assert.equal(w.document.querySelector('[name=name]').value, '');
 });
+
+// ---- ARIA-based forms (div role=radio / checkbox / listbox, aria-labelledby) ---------------------------------
+const ARIA = fs.readFileSync(path.join(ROOT, 'tests', 'fixtures', 'aria_form.html'), 'utf8');
+const ariaPage = () => { const w = page(ARIA); return { w, TG: load(w) }; };
+const radio = (s, group, label) => s.fields.find((f) => f.group === group && f.label === label);
+
+test('ARIA form: text inputs get their question as label; radios, checkboxes and the listbox are fields', () => {
+  const { TG } = ariaPage();
+  const s = TG.collect();
+  const labels = Array.from(s.fields, (f) => `${f.type}:${f.group ? f.group + '/' : ''}${f.label}`);
+  assert.deepEqual(labels, [
+    'text:Full name', 'email:Email address', 'textarea:Notes',
+    'radio:Plan/Basic', 'radio:Plan/Standard',                       // the disabled one is not offered
+    'radio:Payment method/Bank transfer', 'radio:Payment method/Online wallet',
+    'select:Country / Region',
+    'checkbox:Terms/I agree to the terms of use', 'checkbox:Interests/Music']);
+  assert.equal(byLabel(s, 'Full name').required, true);
+  assert.equal(byLabel(s, 'Notes').required, false);
+  assert.equal(radio(s, 'Plan', 'Basic').required, true);             // aria-required on the group
+  assert.equal(radio(s, 'Plan', 'Basic').aria, true);
+  assert.equal(radio(s, 'Plan', 'Basic').checked, false);
+  assert.equal(byLabel(s, 'Interests/Music'.split('/')[1]).required, false);
+  const lb = byLabel(s, 'Country / Region');
+  assert.equal(lb.tag, 'select');
+  assert.deepEqual(Array.from(lb.options, (o) => [o.value, o.text]), [['', 'Choose'], ['JP', 'Japan'], ['US', 'United States']]);
+  assert.equal(lb.required, true);
+  // the image-only option still has a name (aria-label)
+  assert.ok(radio(s, 'Payment method', 'Online wallet'));
+  // refs are stable
+  assert.deepEqual(Array.from(TG.collect().fields, (f) => f.ref), Array.from(s.fields, (f) => f.ref));
+});
+
+test('ARIA form: fill clicks the exact radio, picks the exact list option, never ticks consent, never submits', async () => {
+  const { w, TG } = ariaPage();
+  const d = w.document;
+  const s = TG.collect();
+  const res = await TG.fill({ fills: [
+    { ref: byLabel(s, 'Full name').ref, action: 'set', value: 'Taro Yamada' },
+    { ref: byLabel(s, 'Email address').ref, action: 'set', value: 'taro@example.com' },
+    { ref: radio(s, 'Plan', 'Standard').ref, action: 'check', value: '' },
+    { ref: byLabel(s, 'Country / Region').ref, action: 'select', value: 'Japan' },          // by text
+    { ref: radio(s, 'Terms', 'I agree to the terms of use').ref, action: 'check', value: '' },   // consent: refused
+  ] }, { postalWait: 0 });
+  assert.equal(d.querySelector('input[type=text]').value, 'Taro Yamada');
+  assert.equal(d.querySelector('input[type=email]').value, 'taro@example.com');
+  assert.equal(d.getElementById('p2').getAttribute('aria-checked'), 'true');
+  assert.equal(d.getElementById('p1').getAttribute('aria-checked'), 'false');
+  assert.equal(d.querySelector('[role=option][data-value=JP]').getAttribute('aria-selected'), 'true');
+  assert.equal(d.querySelector('[role=option][data-value=""]').getAttribute('aria-selected'), 'false');
+  assert.equal(d.getElementById('c1').getAttribute('aria-checked'), 'false');               // consent left to the user
+  assert.ok(res.needs.some((x) => /terms/.test(x.label) && /consent/.test(x.why)), JSON.stringify(res.needs));
+  // the groups the mapping did not name are untouched
+  assert.equal(d.getElementById('m1').getAttribute('aria-checked'), 'false');
+  assert.equal(d.getElementById('m2').getAttribute('aria-checked'), 'false');
+  assert.equal(w.submits, 0);
+  assert.equal(res.filled.length, 4);
+});
+
+test('ARIA form: no exact option -> nothing is chosen (no default pick); disabled and wrong kinds are skipped', async () => {
+  const { w, TG } = ariaPage();
+  const d = w.document;
+  const s = TG.collect();
+  const res = await TG.fill({ fills: [
+    { ref: byLabel(s, 'Country / Region').ref, action: 'select', value: 'Jap' },           // not exact
+    { ref: byLabel(s, 'Country / Region').ref, action: 'select', value: '' },               // never the placeholder
+    { ref: radio(s, 'Plan', 'Basic').ref, action: 'set', value: 'x' },                      // a radio is not a text field
+    { ref: byLabel(s, 'Full name').ref, action: 'check', value: '' },                       // a text field is not a check box
+  ] }, { postalWait: 0 });
+  assert.equal(d.querySelector('[role=option][data-value=""]').getAttribute('aria-selected'), 'true');
+  assert.equal(d.querySelectorAll('[role=radio][aria-checked=true]').length, 0);
+  assert.deepEqual(Array.from(res.skipped, (x) => x.why), ['not a check box', 'wrong kind of field', 'option not in the list', 'option not in the list']);
+  assert.equal(res.filled.length, 0);
+});
+
+test('ARIA form: a page that ignores the click is reported, not claimed as filled', async () => {
+  const { w, TG } = ariaPage();
+  w.ignoreClicks = true;
+  const s = TG.collect();
+  const res = await TG.fill({ fills: [
+    { ref: radio(s, 'Plan', 'Basic').ref, action: 'check', value: '' },
+    { ref: byLabel(s, 'Country / Region').ref, action: 'select', value: 'JP' },
+  ] }, { postalWait: 0 });
+  assert.equal(res.filled.length, 0);
+  assert.deepEqual(Array.from(res.skipped, (x) => x.why), ['the page did not take the click', 'the page did not take the choice']);
+});
+
+test('ARIA form: a checkbox the profile asks for is ticked unless it is a consent / terms box', async () => {
+  const { w, TG } = ariaPage();
+  const s = TG.collect();
+  const res = await TG.fill({ fills: [{ ref: byLabel(s, 'Music').ref, action: 'check', value: '' }] }, { postalWait: 0 });
+  assert.equal(w.document.getElementById('c2').getAttribute('aria-checked'), 'true');
+  assert.equal(res.filled.length, 1);
+});
+
+test('ARIA form: the bookmarklet-built page code collects the same fields (ASCII, no token in the schema)', () => {
+  const { w, TG } = ariaPage();
+  const s = TG.collect();
+  assert.ok(!JSON.stringify(s).includes('password'));
+  assert.equal(s.fields.filter((f) => f.aria).length, 7);
+});

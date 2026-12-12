@@ -1,5 +1,5 @@
 /*
- * termux-grok bookmarklet loader (v0.2.4). `form bookmarklet` minifies this, puts in the port and
+ * termux-grok bookmarklet loader (v0.2.5). `form bookmarklet` minifies this, puts in the port and
  * token, and makes it a javascript: URL (well under Brave Android's 5,000-character bookmark limit).
  * Lines are joined without line breaks, so every statement ends with ; or a brace.
  *
@@ -18,26 +18,34 @@
  *       (key = the token) is right; that code then works in copy / paste mode. When the browser will not
  *       let the page read the clipboard, a text box takes the paste (prompt() cuts long text at about
  *       5,000 characters; the code is about 24,000).
+ * Trusted Types (require-trusted-types-for 'script'): a policy "termux-grok" is made once per page; the
+ *    inline script text and the script src go through it, and the script carries the page's own nonce
+ *    (read from a script[nonce]), so strict nonce-based script-src pages run it too. Every step's error
+ *    is pushed to the panel; nothing may die silently.
  * Both a and b need the code to run: new Function, or an inline <script>. A page that forbids both
  * needs `form bookmarklet --full` or `screen do`.
  */
 (function(){
-var P=__PORT__,T='__TOKEN__',O='http://127.0.0.1:'+P,d=document,w=window,E=[],V=0;
+var P=__PORT__,T='__TOKEN__',O='http://127.0.0.1:'+P,d=document,w=window,E=[],V=0,Z=0;
 d.addEventListener('securitypolicyviolation',function(e){E.push('CSP blocked '+e.violatedDirective);});
-function R(c,B){var f;try{f=new Function('B',c);}catch(e){E.push('eval: '+e.name);
-try{w.__tgB=B;w.__tgR=0;var s=d.createElement('script');s.textContent='window.__tgR=1;(function(B){'+c+'\n})(window.__tgB)';d.documentElement.appendChild(s);s.remove();}catch(x){E.push('inline script: '+x.name);}
+function I(x){return x;}
+try{Z=w.trustedTypes&&(w.__tgZ=w.__tgZ||trustedTypes.createPolicy('termux-grok',{createScript:I,createScriptURL:I}));}catch(e){E.push('trusted types: '+e.name);}
+function N(){var e=d.querySelector('script[nonce]');return e&&(e.nonce||e.getAttribute('nonce'))||'';}
+function R(c,B){var f,t,s;try{f=new Function('B',c);}catch(e){E.push('eval: '+e.name);
+w.__tgB=B;w.__tgR=0;t='window.__tgR=1;(function(B){'+c+'\n})(window.__tgB)';
+try{s=d.createElement('script');s.nonce=N();s.textContent=Z?Z.createScript(t):t;d.documentElement.appendChild(s);s.remove();}catch(y){E.push('inline script: '+y.name);}
 delete w.__tgB;if(w.__tgR){delete w.__tgR;return 1;}E.push('inline script: blocked');V=1;return 0;}f(B);return 1;}
 function L(m,b,a){var x=d.getElementById('tg-l'),t;if(x){x.remove();}
 x=d.createElement('div');x.id='tg-l';
-x.style.cssText='position:fixed;z-index:2147483647;left:0;right:0;bottom:0;background:#fff;color:#000;font:14px sans-serif;padding:8px;white-space:pre-wrap';
+x.style.cssText='position:fixed;z-index:2147483647;left:0;right:0;bottom:0;background:#fff;color:#000;padding:8px;white-space:pre-wrap';
 x.textContent=m+'\n';
 if(a){t=d.createElement('textarea');t.style.cssText='display:block;width:95%;height:5em;font-size:12px';t.placeholder=a;x.appendChild(t);}
 b.concat([['Close',function(){x.remove();}]]).forEach(function(b){var e=d.createElement('button');e.textContent=b[0];e.onclick=b[1];x.appendChild(e);});
 d.documentElement.appendChild(x);return t;}
 function M(){
 var X=/CSP blocked (connect|default)-src/.test(E.join());
-L('termux-grok: no code loaded\n- '+E.join('\n- ')+(V?'\nEval and inline scripts are blocked here: use screen do.':(X?'\nThis site\'s CSP blocks localhost: tap Bridge tab (a 2nd tab), then come back here.':'\nIf Android said the site cannot ask for permission: close overlay / bubble apps (Dashlane, chat bubbles, screen filters, Termux:Float), tap again, Allow.\nChrome: allow local network access.\nBrave (cannot reach 127.0.0.1): run termux-grok form clip in Termux, come back, tap tgfill again. Or:')),
-V?[]:(X?[['Bridge tab',W],['Paste code',function(){C(0);}]]:[['Paste code',function(){C(0);}],['Bridge tab',W]]));
+L('termux-grok: no code loaded\n- '+E.join('\n- ')+(V?'\nEval, inline scripts (CSP / Trusted Types) are blocked here: use screen do.':(X?'\nThis site\'s CSP blocks localhost: tap Bridge tab (a 2nd tab), then come back here.':'\nAndroid: close overlay / bubble apps (chat bubbles, screen filters), tap again, Allow. Chrome: allow local network access. Brave: run termux-grok form clip, come back, tap again. Or:')),
+V?[]:[['Bridge tab',W],['Paste code',function(){C(0);}]]);
 }
 function W(){
 var u=open(O+'/bridge#'+T,'tgbridge');
@@ -56,14 +64,15 @@ return k.importKey('raw',u.encode(T),{name:'HMAC',hash:'SHA-256'},false,['verify
 }).catch(function(e){E.push('clipboard: '+e);if(a){S();}else{M();}});
 }
 function S(){
-var s=d.createElement('script');s.src=O+'/tgfill.js?t='+T;
+var s=d.createElement('script'),u=O+'/tgfill.js?t='+T;
+try{s.nonce=N();s.src=Z?Z.createScriptURL(u):u;}catch(e){E.push('script tag: '+e.name);return M();}
 s.onerror=function(){E.push('script tag: load error');M();};
 d.documentElement.appendChild(s);
 }
 try{
 fetch(O+'/tgfill.js',{headers:{'X-TG-Token':T},credentials:'omit',cache:'no-store',targetAddressSpace:'loopback'}).then(function(r){
-if(!r.ok){E.push('fetch: HTTP '+r.status+(r.status===401?' (token mismatch: make the bookmarklet again)':''));return M();}
+if(!r.ok){E.push('fetch: HTTP '+r.status+(r.status===401?' (token mismatch: remake the bookmark)':''));return M();}
 return r.text().then(function(c){if(!R(c)){S();}});
-},function(e){E.push('fetch: '+e.name+': '+e.message+' (blocked before termux-grok, or serve not running)');C(1);});
+},function(e){E.push('fetch: '+e.name+': '+e.message+' (blocked, or serve not running)');C(1);}).catch(function(e){E.push('loader: '+e);M();});
 }catch(e){E.push('fetch: '+e);C(1);}
 })();

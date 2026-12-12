@@ -36,7 +36,7 @@ function py(expr) {
 }
 function loaderFor(token, port) {
   const out = py(`form.build_loader(${JSON.stringify(token)}, ${port})`);
-  assert.ok(out.length < 4500, 'loader length ' + out.length);
+  assert.ok(out.length < 4700, 'loader length ' + out.length);
   return decodeURIComponent(out.slice('javascript:'.length));
 }
 const signed = (token) => py(`form.signed_code(${JSON.stringify(token)})`);
@@ -74,16 +74,40 @@ function page(opts) {
   if (opts.blockEval) {
     w.Function = function () { throw new w.EvalError('Refused to evaluate a string as JavaScript'); };
   }
-  if (opts.blockScript || opts.blockInline) {
+  if (opts.tt) {   // require-trusted-types-for 'script' (+ a nonce'd page script, like strict-dynamic pages have)
+    const sc = w.document.createElement('script');
+    sc.setAttribute('nonce', 'abc123');
+    w.document.body.appendChild(sc);
+    class TS { constructor(v) { this.v = v; } toString() { return this.v; } }
+    class TSU { constructor(v) { this.v = v; } toString() { return this.v; } }
+    state.TS = TS; state.TSU = TSU;
+    w.trustedTypes = { createPolicy(name, rules) {
+      if (opts.ttNoPolicy) { throw new w.TypeError('Policy "' + name + '" disallowed.'); }
+      return { createScript: (x) => new TS(rules.createScript(x)), createScriptURL: (x) => new TSU(rules.createScriptURL(x)) };
+    } };
+    w.Function = function () { throw new w.TypeError("This document requires 'TrustedScript' assignment."); };
+  }
+  if (opts.blockScript || opts.blockInline || opts.tt) {
     const orig = w.document.createElement.bind(w.document);
+    const realText = Object.getOwnPropertyDescriptor(w.Node.prototype, 'textContent').set;
     w.document.createElement = (t) => {
       const e = orig(t);
       if (String(t).toLowerCase() === 'script') {
-        if (opts.blockScript) {
-          Object.defineProperty(e, 'src', { set(v) { state.scriptSrc = v; setTimeout(() => e.onerror && e.onerror(new w.Event('error')), 5); }, get() { return state.scriptSrc || ''; } });
+        if (opts.blockScript || opts.tt) {
+          Object.defineProperty(e, 'src', { set(v) {
+            if (opts.tt && !(v instanceof state.TSU)) { throw new w.TypeError("This document requires 'TrustedScriptURL' assignment."); }
+            state.scriptSrc = String(v);
+            if (opts.blockScript) { setTimeout(() => e.onerror && e.onerror(new w.Event('error')), 5); }
+            else { e.setAttribute('src', String(v)); }
+          }, get() { return state.scriptSrc || ''; } });
         }
-        if (opts.blockInline) {   // CSP without 'unsafe-inline': the code is refused and never runs
-          Object.defineProperty(e, 'textContent', { set(v) { state.inlineRefused = (state.inlineRefused || 0) + 1; }, get() { return ''; } });
+        if (opts.blockInline || opts.tt) {
+          Object.defineProperty(e, 'textContent', { set(v) {
+            if (opts.tt && !(v instanceof state.TS)) { throw new w.TypeError("This document requires 'TrustedScript' assignment."); }
+            if (opts.blockInline) { state.inlineRefused = (state.inlineRefused || 0) + 1; return; }   // CSP without 'unsafe-inline' / nonce
+            state.inlineNonce = e.nonce || e.getAttribute('nonce');
+            realText.call(e, String(v));
+          }, get() { return ''; } });
         }
       }
       return e;
@@ -154,7 +178,7 @@ test('wrong token -> panel says HTTP 401 and what to do; no script tag', async (
   p.w.eval(loaderFor('W'.repeat(32), cfg.port));
   assert.ok(await until(() => panel(p.w)), 'panel');
   const t = panel(p.w).textContent;
-  assert.match(t, /fetch: HTTP 401 \(token mismatch: make the bookmarklet again\)/);
+  assert.match(t, /fetch: HTTP 401 \(token mismatch: remake the bookmark\)/);
   assert.equal(p.w.document.querySelector('script[src*="tgfill.js"]'), null);
   assert.deepEqual(p.alerts, []);
 });
@@ -166,8 +190,8 @@ test('Shields-like block (fetch and script fail) -> panel names both steps, over
   const t = panel(p.w).textContent;
   assert.match(t, /fetch: TypeError: Failed to fetch/);
   assert.match(t, /script tag: load error/);
-  assert.match(t, /Brave \(cannot reach 127\.0\.0\.1\): run termux-grok form clip/);
-  assert.match(t, /overlay \/ bubble apps \(Dashlane, chat bubbles, screen filters, Termux:Float\)/);
+  assert.match(t, /Brave: run termux-grok form clip/);
+  assert.match(t, /overlay \/ bubble apps \(chat bubbles, screen filters\)/);
   assert.ok(btn(p.w, 'Bridge tab') && btn(p.w, 'Paste code') && btn(p.w, 'Close'));
   btn(p.w, 'Close').click();
   assert.equal(panel(p.w), null);
@@ -198,7 +222,7 @@ test('eval, inline and script all blocked -> only "use screen do", no fallbacks 
   const t = panel(p.w).textContent;
   assert.match(t, /eval: EvalError/);
   assert.match(t, /inline script: blocked/);
-  assert.match(t, /Eval and inline scripts are blocked here: use screen do/);
+  assert.match(t, /inline scripts \(CSP \/ Trusted Types\) are blocked here: use screen do/);
   assert.equal(btn(p.w, 'Bridge tab'), undefined);
   assert.equal(btn(p.w, 'Paste code'), undefined);
 });
@@ -228,7 +252,7 @@ test('strict CSP: the panel says Bridge tab first; the bridge tab fills the form
   assert.match(t, /CSP blocked script-src-elem/);
   assert.match(t, /script tag: load error/);
   assert.match(t, /This site's CSP blocks localhost: tap Bridge tab/);
-  assert.doesNotMatch(t, /Brave \(cannot reach/);
+  assert.doesNotMatch(t, /Brave: run termux-grok form clip/);
   const names = [...panel(p.w).querySelectorAll('button')].map((b) => b.textContent);
   assert.deepEqual(names, ['Bridge tab', 'Paste code', 'Close']);
   btn(p.w, 'Bridge tab').click();
@@ -251,7 +275,7 @@ test('strict CSP without unsafe-inline: the bridge tab cannot run the code and t
   assert.ok(await until(() => panel(p.w)), 'panel');
   btn(p.w, 'Bridge tab').click();                                       // the code arrives, but nothing can run it
   assert.ok(await until(() => /inline script: blocked/.test(panel(p.w).textContent)), 'said in the panel');
-  assert.match(panel(p.w).textContent, /Eval and inline scripts are blocked here: use screen do/);
+  assert.match(panel(p.w).textContent, /inline scripts \(CSP \/ Trusted Types\) are blocked here: use screen do/);
   assert.ok(!btn(p.w, 'Bridge tab') && !btn(p.w, 'Paste code'));
   assert.equal(val(p.w, 'name'), '');
 });
@@ -476,4 +500,66 @@ test('Paste code on a page without WebCrypto (http) is refused', async () => {
   btn(p.w, 'Paste code').click();
   assert.ok(await until(() => /needs https/.test(panel(p.w).textContent)));
   assert.equal(p.w.document.getElementById('termux-grok-overlay'), null);
+});
+
+// ---- Trusted Types (require-trusted-types-for 'script') + nonce, as on strict hosted-form pages ----------------
+test('Trusted Types page (eval refused): the code runs as a nonce\'d inline script made with a policy; the form is filled', async () => {
+  const p = page({ tt: true });
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'), 'filled');
+  await sleep(700);
+  assert.equal(val(p.w, 'tel'), '09012345678');
+  assert.equal(p.state.inlineNonce, 'abc123');              // the page's own nonce, so a nonce-based script-src lets it run
+  assert.equal(p.w.document.querySelector('[name=agree]').checked, false);
+  assert.equal(p.w.submits, 0);
+  assert.equal(panel(p.w), null);
+  assert.equal(p.w.__tgB, undefined);
+  assert.equal(p.w.__tgR, undefined);
+});
+
+test('Trusted Types page, a second tap reuses the one policy (no "policy already exists" error)', async () => {
+  const p = page({ tt: true });
+  let made = 0;
+  const mk = p.w.trustedTypes.createPolicy;
+  p.w.trustedTypes.createPolicy = (n, r) => { if (++made > 1) { throw new p.w.TypeError('Policy with name "' + n + '" already exists.'); } return mk(n, r); };
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'));
+  p.w.document.querySelector('[name=name]').value = '';
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => val(p.w, 'name') === '山田 太郎'), 'second tap works too');
+  assert.equal(made, 1);
+});
+
+test('Trusted Types page that refuses inline scripts and script tags: the panel says so (no silent failure)', async () => {
+  const p = page({ tt: true, blockInline: true, blockScript: true });
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  const t = panel(p.w).textContent;
+  assert.match(t, /eval: TypeError/);
+  assert.match(t, /inline script: blocked/);
+  assert.match(t, /script tag: load error/);
+  assert.match(t, /use screen do/);
+  assert.equal(val(p.w, 'name'), '');
+});
+
+test('Trusted Types page that refuses our policy: every step is named in the panel (an exception never dies silently)', async () => {
+  const p = page({ tt: true, ttNoPolicy: true });
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  const t = panel(p.w).textContent;
+  assert.match(t, /trusted types: TypeError/);
+  assert.match(t, /eval: TypeError/);
+  assert.match(t, /inline script: TypeError/);
+  assert.match(t, /script tag: TypeError/);
+  assert.equal(val(p.w, 'name'), '');
+});
+
+test('an exception inside the loader\'s fetch chain shows up in the panel', async () => {
+  const p = page();
+  p.w.Response && (p.w.Response = undefined);
+  const real = p.w.fetch;
+  p.w.fetch = (u, o) => real(u, o).then((r) => ({ ok: true, text: () => { throw new p.w.Error('boom'); } }));
+  p.w.eval(loaderFor(cfg.token, cfg.port));
+  assert.ok(await until(() => panel(p.w)), 'panel');
+  assert.match(panel(p.w).textContent, /loader: Error: boom/);
 });

@@ -169,8 +169,8 @@ class LoaderTest(unittest.TestCase):
     def test_messages_name_the_step_and_the_next_step(self):
         code = self.code()
         for s in ("fetch: HTTP ", "token mismatch", "fetch: '+e.name", "script tag: load error", "eval: ",
-                  "cannot reach 127.0.0.1): run termux-grok form clip", "allow local network access",
-                  "overlay / bubble apps", "Dashlane", "Termux:Float", "screen do", "bad signature, not run",
+                  "Brave: run termux-grok form clip", "allow local network access",
+                  "overlay / bubble apps", "screen do", "bad signature, not run",
                   "popup blocked"):
             self.assertIn(s, code)
 

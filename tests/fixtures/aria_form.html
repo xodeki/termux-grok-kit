@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sample ARIA form</title></head>
+<body>
+<!-- Synthetic test form with generic names. It mimics ARIA-based forms of hosted form builders: questions are
+     div role=heading, text fields are real inputs labelled with aria-labelledby, choices are div role=radio /
+     role=checkbox inside role=radiogroup / role=group, a dropdown is a div role=listbox with role=option items.
+     The page script behaves like such a form: it only reacts to clicks. -->
+<script nonce="n0nce">
+window.submits = 0;
+document.addEventListener('click', function (e) {
+  var t = e.target.closest('[role=radio], [role=checkbox], [role=option], [role=listbox]');
+  if (!t || t.getAttribute('aria-disabled') === 'true' || window.ignoreClicks) { return; }
+  var role = t.getAttribute('role');
+  if (role === 'radio') {
+    t.closest('[role=radiogroup]').querySelectorAll('[role=radio]').forEach(function (r) { r.setAttribute('aria-checked', 'false'); });
+    t.setAttribute('aria-checked', 'true');
+  } else if (role === 'checkbox') {
+    t.setAttribute('aria-checked', t.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+  } else if (role === 'listbox') {
+    t.setAttribute('aria-expanded', 'true');                 // opens the popup
+  } else if (role === 'option') {
+    var lb = t.closest('[role=listbox]');
+    if (lb.getAttribute('aria-expanded') !== 'true') { return; }   // options only react while the list is open
+    lb.querySelectorAll('[role=option]').forEach(function (o) { o.setAttribute('aria-selected', 'false'); });
+    t.setAttribute('aria-selected', 'true');
+    lb.setAttribute('aria-expanded', 'false');
+  }
+});
+</script>
+<form id="f" onsubmit="window.submits++; return false;">
+  <div role="heading" aria-level="1">Registration</div>
+
+  <div role="listitem">
+    <div id="q1" role="heading" aria-level="3"><span>Full name</span><span aria-label="required"> *</span></div>
+    <input type="text" aria-labelledby="q1 q1x" required>
+  </div>
+  <div role="listitem">
+    <div id="q2" role="heading" aria-level="3"><span>Email address</span><span> *</span></div>
+    <input type="email" aria-labelledby="q2" required>
+  </div>
+  <div role="listitem">
+    <div id="q3" role="heading" aria-level="3"><span>Notes</span></div>
+    <textarea aria-labelledby="q3"></textarea>
+  </div>
+
+  <div role="listitem">
+    <div id="q4" role="heading" aria-level="3"><span>Plan</span><span> *</span></div>
+    <div role="radiogroup" aria-labelledby="q4" aria-required="true">
+      <label for="p1"><div id="p1" role="radio" aria-label="Basic" data-value="Basic" aria-checked="false" aria-disabled="false"></div><span>Basic</span></label>
+      <label for="p2"><div id="p2" role="radio" aria-label="Standard" data-value="Standard" aria-checked="false" aria-disabled="false"></div><span>Standard</span></label>
+      <label for="p3"><div id="p3" role="radio" aria-label="Premium" data-value="Premium" aria-checked="false" aria-disabled="true"></div><span>Premium</span></label>
+    </div>
+  </div>
+
+  <div role="listitem">
+    <div id="q5" role="heading" aria-level="3"><span>Payment method</span><span> *</span></div>
+    <div role="radiogroup" aria-labelledby="q5" aria-required="true">
+      <label for="m1"><div id="m1" role="radio" aria-label="Bank transfer" data-value="Bank transfer" aria-checked="false"></div><span>Bank transfer</span></label>
+      <label for="m2"><div id="m2" role="radio" aria-label="Online wallet" data-value="Online wallet" aria-checked="false"></div><span><img alt="" src="x.png"></span></label>
+    </div>
+  </div>
+
+  <div role="listitem">
+    <div id="q6" role="heading" aria-level="3"><span>Country / Region</span><span> *</span></div>
+    <div role="listbox" aria-labelledby="q6" aria-expanded="false">
+      <div role="presentation">
+        <div role="option" data-value="" aria-selected="true"><span>Choose</span></div>
+        <div role="option" data-value="JP" aria-selected="false"><span>Japan</span></div>
+        <div role="option" data-value="US" aria-selected="false"><span>United States</span></div>
+      </div>
+    </div>
+  </div>
+
+  <div role="listitem">
+    <div id="q7" role="heading" aria-level="3"><span>Terms</span></div>
+    <div role="group" aria-labelledby="q7">
+      <label for="c1"><div id="c1" role="checkbox" aria-label="I agree to the terms of use" aria-checked="false"></div><span>I agree to the terms of use</span></label>
+    </div>
+  </div>
+  <div role="listitem">
+    <div id="q8" role="heading" aria-level="3"><span>Interests</span></div>
+    <div role="group" aria-labelledby="q8">
+      <label for="c2"><div id="c2" role="checkbox" aria-label="Music" aria-checked="false"></div><span>Music</span></label>
+    </div>
+  </div>
+
+  <div role="button" tabindex="0" id="send">Submit</div>
+</form>
+</body>
+</html>

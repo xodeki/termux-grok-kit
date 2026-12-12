@@ -1,8 +1,18 @@
 # Changelog
 
-## Unreleased
+## v0.2.5
 
+ARIA-based forms and Trusted Types pages. A phone test on a hosted form (questions and choices drawn with `div role=heading / radio`, CSP with a nonce, `'strict-dynamic'` and `require-trusted-types-for 'script'`) showed the loader fetch the code (`GET /tgfill.js` 200) and then nothing: no panel, no `/v1/map`. Reproduced in headless Chrome with a copy of that kind of page's markup and its real CSP headers (as a `javascript:` navigation, like a bookmark).
+
+- **Root cause 1 (silent stop):** with `require-trusted-types-for 'script'`, `new Function(string)`, `script.textContent = string` and `script.src = string` throw a `TypeError`. The `TypeError` from `script.src` in the loader's last fallback was not caught, so no panel was shown. The loader now makes a Trusted Types policy (`termux-grok`, created once per page), runs the code as an inline `<script>` made with it and carrying the page's own nonce (read from an existing `script[nonce]`), sets the `script src` through the policy and the nonce too, and catches errors in every step: `trusted types: …`, `inline script: …`, `script tag: …`; an exception in the fetch chain is shown as `loader: …`. A page that refuses all of it gets the panel and *use screen do*.
+- **Root cause 2 (empty form):** only `input` / `select` / `textarea` were read. `form_core.js` now also reads `role=radio` and `role=checkbox` (one field each: label from `aria-label` / `aria-labelledby` / the wrapping `label` / its text; group = the question from the `role=radiogroup` / `role=group` `aria-labelledby`; required from `aria-required` or the `*`; checked from `aria-checked`) and `role=listbox` (a select whose options are its `role=option` items; the empty placeholder entry is never chosen).
+- **Filling ARIA widgets:** clicks the one radio / option whose value or text is exactly the chosen one, waits briefly, and checks `aria-checked` / `aria-selected`; if the page did not take the click it is reported (*the page did not take the click / choice*), not counted as filled. Consent / terms checkboxes are never ticked (the question above the checkbox counts when judging), `aria-disabled` widgets are skipped, no default is ever picked. Nothing is submitted.
+- **Server:** the schema keeps an `aria` flag; the Grok instructions say how these fields work (and not to guess a choice); a required radio group without an answer in the profile is listed once, by its question, under *Needs you* (also for native radios).
+- The loader is about 4,000 characters (about 4,550 as a URL, 4,850 if Brave writes `'` as `%27`); the warning threshold is 4,700. Panel texts are shorter to make room; the clipboard / bridge steps are unchanged.
+- **Update:** `git pull` and make the bookmark again (`termux-grok form bookmarklet`; the token can stay): the fix is in the loader, which lives in the bookmark.
+- Tests: `tests/fixtures/aria_form.html`, jsdom tests for collecting and filling ARIA widgets and for Trusted Types pages (policy, nonce, every failing step shown), `tests/test_v025.py`.
 - Docs: README (EN / JA) lists Firefox for Android as a supported browser for `form`; with v0.2.4, the form fill was confirmed on a phone in both Chrome and Firefox for Android, including a strict-CSP registration page.
+- The dropdown (`role=listbox`) code follows the common markup and is tested on a synthetic form only; the radio and text-box paths were also run in headless Chrome on a copy of real hosted-form markup.
 
 ## v0.2.4
 

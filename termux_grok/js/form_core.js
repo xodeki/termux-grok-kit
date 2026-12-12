@@ -5,6 +5,8 @@
  * 1. collect(): reads the live DOM of the visible form (also same-origin iframes) into a schema:
  *    a stable ref per control (data-tg-ref), tag, type, name, id, autocomplete, placeholder,
  *    label, required, maxlength, the options of selects, the current value (never a password).
+ *    ARIA-based forms (div role=radio / role=checkbox / role=listbox with aria-labelledby, as used by
+ *    common hosted form builders) are read too: one field per radio / checkbox, one select per listbox.
  * 2. run(): sends the schema to the local `termux-grok form serve` (127.0.0.1, secret token) and
  *    gets back a validated mapping {ref -> value | option | check}. If the page blocks that
  *    request (CSP connect-src, http page, no permission) it offers copy / paste through Termux.
@@ -70,6 +72,23 @@ var TG = (function () {
 
   function isControl(n) {
     return n && n.nodeType === 1 && /^(INPUT|SELECT|TEXTAREA)$/.test(n.tagName);
+  }
+
+  // ARIA widgets that are not native controls: div role=radio / checkbox / listbox
+  function ariaKind(el) {
+    if (!el || el.nodeType !== 1 || isControl(el)) { return ''; }
+    var r = (el.getAttribute('role') || '').toLowerCase();
+    return r === 'radio' || r === 'checkbox' || r === 'listbox' ? r : '';
+  }
+
+  function kindOf(el) {                      // 'radio' | 'checkbox' | 'listbox' | '' for native and ARIA alike
+    var a = ariaKind(el);
+    if (a) { return a; }
+    return el.type === 'radio' || el.type === 'checkbox' ? el.type : '';
+  }
+
+  function isChecked(el) {
+    return ariaKind(el) ? el.getAttribute('aria-checked') === 'true' : !!el.checked;
   }
 
   // Text of a node without the text of controls, options, scripts and styles in it.
@@ -169,7 +188,44 @@ var TG = (function () {
     return null;
   }
 
+  // The text of the elements an aria-labelledby points to, else the aria-label.
+  function ariaName(el) {
+    var doc = el.ownerDocument, parts = [];
+    (el.getAttribute('aria-labelledby') || '').split(/\s+/).forEach(function (id) {
+      var x = id && doc.getElementById(id);
+      if (x) { parts = parts.concat(textOf(x)); }
+    });
+    if (!parts.length && el.getAttribute('aria-label')) { parts = [el.getAttribute('aria-label')]; }
+    return parts;
+  }
+
+  function ariaLabel(el) {
+    var parts = ariaName(el);
+    if (!parts.length && ariaKind(el) !== 'listbox') {
+      var lb = el.closest('label');
+      if (lb) { parts = textOf(lb); }
+      if (!parts.length) { parts = textOf(el); }
+      if (!parts.length && el.getAttribute('data-value')) { parts = [el.getAttribute('data-value')]; }
+    }
+    var res = parts.length ? labelParts(parts) : (precedingText(el) || { text: '', required: false });
+    res.source = 'aria';
+    return res;
+  }
+
+  // The question of a div radio / checkbox: the aria-labelledby text of its radiogroup / group.
+  function ariaGroup(el) {
+    var g = el.closest('[role=radiogroup], [role=group]');
+    var res = null;
+    if (g) {
+      var p = ariaName(g);
+      if (p.length) { res = labelParts(p); }
+      if (res) { res.required = res.required || g.getAttribute('aria-required') === 'true'; }
+    }
+    return res || precedingText(g || el) || { text: '', required: false };
+  }
+
   function labelOf(el) {
+    if (ariaKind(el)) { return ariaLabel(el); }
     var doc = el.ownerDocument;
     var parts = [];
     var src = '';
@@ -234,6 +290,38 @@ var TG = (function () {
     return r;
   }
 
+  // One schema field for a div radio / checkbox / listbox.
+  function ariaField(el, kind, counter, frame) {
+    if (el.getAttribute('aria-disabled') === 'true' || !shown(el)) { return null; }
+    if (kind !== 'listbox' && el.querySelector('input, select, textarea, [role=radio], [role=checkbox]')) { return null; }
+    var lab = ariaLabel(el);
+    var f = {
+      ref: refOf(el, counter), tag: kind === 'listbox' ? 'select' : 'div', type: kind === 'listbox' ? 'select' : kind,
+      aria: true, name: '', id: clean(el.id, 60), autocomplete: '', placeholder: '', label: lab.text,
+      required: !!(el.getAttribute('aria-required') === 'true' || lab.required),
+      maxlength: null, inputmode: '', pattern: '', readonly: false, frame: frame
+    };
+    if (kind === 'listbox') {
+      f.options = [];
+      var opts = el.querySelectorAll('[role=option]');
+      f.value = '';
+      for (var j = 0; j < opts.length && j < MAX_OPTIONS; j++) {
+        var dv = opts[j].getAttribute('data-value');
+        var txt = clean(opts[j].textContent, 60);
+        f.options.push({ value: dv != null ? dv : txt, text: txt });
+        if (opts[j].getAttribute('aria-selected') === 'true') { f.value = dv != null ? dv : txt; }
+      }
+      if (opts.length > MAX_OPTIONS) { f.options_truncated = true; }
+    } else {
+      var g = ariaGroup(el);
+      f.checked = el.getAttribute('aria-checked') === 'true';
+      f.value = lab.text;
+      f.group = g.text;
+      f.required = f.required || g.required;
+    }
+    return f;
+  }
+
   function collect(quiet) {
     var counter = { n: 1 };
     var all = docs();
@@ -246,9 +334,15 @@ var TG = (function () {
     });
     var fields = [];
     all.forEach(function (d, frame) {
-      var ctrls = d.querySelectorAll('input, select, textarea');
+      var ctrls = d.querySelectorAll('input, select, textarea, [role=radio], [role=checkbox], [role=listbox]');
       for (var i = 0; i < ctrls.length && fields.length < MAX_FIELDS; i++) {
         var el = ctrls[i];
+        var ak = ariaKind(el);
+        if (ak) {
+          var af = ariaField(el, ak, counter, frame);
+          if (af) { fields.push(af); }
+          continue;
+        }
         var type = (el.tagName === 'INPUT' ? (el.getAttribute('type') || 'text') : el.tagName.toLowerCase()).toLowerCase();
         if (/^(hidden|submit|button|reset|image|file|range|color)$/.test(type)) { continue; }
         if (el.disabled || !shown(el)) { continue; }
@@ -322,8 +416,9 @@ var TG = (function () {
   function labelFor(el) { return labelOf(el).text; }
 
   function isConsent(el) {
-    if (el.type !== 'checkbox') { return false; }
-    return CONSENT_RE.test(labelFor(el) + ' ' + (el.name || '') + ' ' + (el.id || ''));
+    if (kindOf(el) !== 'checkbox') { return false; }
+    var g = ariaKind(el) ? ' ' + ariaGroup(el).text : '';     // the question above an ARIA checkbox counts too
+    return CONSENT_RE.test(labelFor(el) + ' ' + (el.name || '') + ' ' + (el.id || '') + g);
   }
 
   function isPostal(el) {
@@ -366,6 +461,33 @@ var TG = (function () {
     return items;
   }
 
+  // A div listbox (dropdown): open it, click the option whose value or text is exactly the wanted one.
+  // Never a default: no exact match, nothing happens.
+  function pickListbox(el, want, res, f, lab) {
+    function options() { return el.querySelectorAll('[role=option]'); }
+    function find1() {
+      var o = options(), i;
+      for (i = 0; i < o.length; i++) { if (o[i].getAttribute('data-value') === want) { return o[i]; } }
+      for (i = 0; i < o.length; i++) { if (clean(o[i].textContent) === clean(want)) { return o[i]; } }
+      return null;
+    }
+    var opt = want.trim() ? find1() : null;                // the empty placeholder entry is never chosen
+    if (!opt || opt.getAttribute('data-value') === '') { res.skipped.push({ ref: f.ref, label: lab, why: 'option not in the list' }); return Promise.resolve(); }
+    if (opt.getAttribute('aria-selected') === 'true') { res.already.push({ ref: f.ref, label: lab }); mark(el, '#1a9e5a', res.state); return Promise.resolve(); }
+    el.click();                                         // opens the list
+    return sleep(150).then(function () {
+      var o2 = find1() || opt;
+      o2.click();
+      return sleep(100).then(function () {
+        if (find1() && find1().getAttribute('aria-selected') === 'true') {
+          mark(el, '#1a9e5a', res.state); res.filled.push({ ref: f.ref, label: lab });
+        } else {
+          mark(el, '#e08a00', res.state); res.skipped.push({ ref: f.ref, label: lab, why: 'the page did not take the choice' });
+        }
+      });
+    });
+  }
+
   // mapping: {fills: [{ref, action: set|select|check, value}]}
   function fill(mapping, opts) {
     opts = opts || {};
@@ -384,16 +506,33 @@ var TG = (function () {
       seen[f.ref] = true;
       var lab = name(el, f);
       if (el.type === 'password') { res.needs.push({ ref: f.ref, label: lab, why: 'password' }); return step(); }
-      if (el.disabled || el.readOnly) { res.skipped.push({ ref: f.ref, label: lab, why: 'read-only' }); return step(); }
+      var ak = ariaKind(el);
+      if (el.disabled || el.readOnly || (ak && el.getAttribute('aria-disabled') === 'true')) { res.skipped.push({ ref: f.ref, label: lab, why: 'read-only' }); return step(); }
       if (f.action === 'check') {
-        if (el.type !== 'checkbox' && el.type !== 'radio') { res.skipped.push({ ref: f.ref, label: lab, why: 'not a check box' }); return step(); }
+        var kind = kindOf(el);
+        if (kind !== 'checkbox' && kind !== 'radio') { res.skipped.push({ ref: f.ref, label: lab, why: 'not a check box' }); return step(); }
         if (isConsent(el)) { res.needs.push({ ref: f.ref, label: lab, why: 'consent / terms: tick it yourself' }); mark(el, '#e08a00', res.state); return step(); }
-        if (el.checked) { res.already.push({ ref: f.ref, label: lab }); return step(); }
+        if (isChecked(el)) { res.already.push({ ref: f.ref, label: lab }); return step(); }
+        if (ak) {
+          // a div radio / checkbox: click it like a finger would, then see whether the page took it
+          el.click();
+          return sleep(80).then(function () {
+            if (isChecked(el)) {
+              mark(el, '#1a9e5a', res.state); res.filled.push({ ref: f.ref, label: lab });
+            } else {
+              mark(el, '#e08a00', res.state); res.skipped.push({ ref: f.ref, label: lab, why: 'the page did not take the click' });
+            }
+            return step();
+          });
+        }
         el.click();
         if (!el.checked) { el.checked = true; fire(el, ['input', 'change']); }
         mark(el, '#1a9e5a', res.state);
         res.filled.push({ ref: f.ref, label: lab });
         return step();
+      }
+      if (f.action === 'select' && ak === 'listbox') {
+        return pickListbox(el, String(f.value), res, f, lab).then(step);
       }
       if (f.action === 'select') {
         if (el.tagName !== 'SELECT') { res.skipped.push({ ref: f.ref, label: lab, why: 'not a list' }); return step(); }
@@ -407,7 +546,7 @@ var TG = (function () {
         res.filled.push({ ref: f.ref, label: lab });
         return step();
       }
-      if (f.action !== 'set' || el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'radio') {
+      if (f.action !== 'set' || ak || el.tagName === 'SELECT' || el.type === 'checkbox' || el.type === 'radio') {
         res.skipped.push({ ref: f.ref, label: lab, why: 'wrong kind of field' }); return step();
       }
       var v = String(f.value == null ? '' : f.value);
@@ -439,7 +578,7 @@ var TG = (function () {
         var el = find(x.ref);
         if (!el) { return; }
         if (x.type === 'password') { if (!seen[x.ref]) { res.needs.push({ ref: x.ref, label: x.label, why: 'password' }); } mark(el, '#e08a00', res.state); return; }
-        if (isConsent(el) && !el.checked) { res.needs.push({ ref: x.ref, label: x.label, why: 'consent / terms: tick it yourself' }); mark(el, '#e08a00', res.state); return; }
+        if (isConsent(el) && !isChecked(el)) { res.needs.push({ ref: x.ref, label: x.label, why: 'consent / terms: tick it yourself' }); mark(el, '#e08a00', res.state); return; }
         if (x.required && !x.checked && !(x.value || '').trim() && x.type !== 'radio') {
           res.needs.push({ ref: x.ref, label: x.label, why: 'no value in the profile' }); mark(el, '#e08a00', res.state);
         }

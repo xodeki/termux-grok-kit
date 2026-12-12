@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 CONFIG_PATH = "~/.config/termux-grok/form.json"
 BOOKMARKLET_PATH = "~/.config/termux-grok/bookmarklet.txt"
 DEFAULT_PORT = 8765
-BOOKMARK_LIMIT = 4500   # Brave on Android cuts a bookmark URL at 5,000 (and may write ' as %27, +2 each); keep under
+BOOKMARK_LIMIT = 4700   # Brave on Android cuts a bookmark URL at 5,000 (and may write ' as %27, +2 each); keep under
 MAX_BODY = 1_000_000
 MAX_FIELDS = 150
 REF_RE = re.compile(r"^f\d{1,5}$")
@@ -212,7 +212,7 @@ def sanitize_schema(raw) -> dict:
         for k in ("name", "id", "autocomplete", "placeholder", "label", "group", "inputmode", "pattern"):
             if f.get(k):
                 g[k] = _s(f.get(k), 80)
-        for k in ("required", "readonly", "checked"):
+        for k in ("required", "readonly", "checked", "aria"):
             if f.get(k):
                 g[k] = True
         ml = f.get("maxlength")
@@ -268,7 +268,9 @@ For each field you can fill from the PROFILE return one entry {ref, action, valu
   the profile's data. If the options split a prefecture (for example 東京(23区内) and 東京(23区外)), decide by the
   city in the profile. If no option fits, do not fill the field.
 - action "check" for one radio button of a group (the option that matches the profile) or a checkbox the profile
-  clearly asks for; value = "".
+  clearly asks for; value = "". Fields with "aria": true are div radios / checkboxes / listboxes of ARIA-based forms:
+  they work the same way (a radio's "label" is its option, its "group" is the question; a listbox is a select). Pick
+  an option only when the profile says which one; never choose by guessing, never a default.
 Never fill: password fields, consent / terms / privacy / newsletter checkboxes, CAPTCHA, coupon or comment fields
 the profile has nothing for. Never fill a field twice. A confirm field (確認 / 確認用 / confirm) gets the same value
 as the field it confirms. Put the ref of each field you leave empty that looks required into "unmapped".
@@ -454,6 +456,9 @@ def validate(schema: dict, reply: dict, profile: str | None, extra: str | None =
     rejected_refs = {r for r, _, _ in res.rejected}
     groups_done = {(fields[r].get("frame", 0), fields[r].get("name") or fields[r].get("group") or r)
                    for r in done if fields[r].get("type") == "radio"}
+    groups_listed: set = set()
+    groups_checked = {(fields[r].get("frame", 0), fields[r].get("name") or fields[r].get("group") or r)
+                      for r in order if fields[r].get("type") == "radio" and fields[r].get("checked")}
     for ref in order:
         f = fields[ref]
         lab = f.get("label") or f.get("name") or ref
@@ -463,9 +468,13 @@ def validate(schema: dict, reply: dict, profile: str | None, extra: str | None =
             continue
         elif f.get("type") == "checkbox" and _is_consent(f) and not f.get("checked"):
             res.needs.append((ref, lab, "consent / terms: tick it yourself"))
+        elif f.get("type") == "radio":
+            # a required radio group nobody chose in: listed once, by its question (never a default pick)
+            key = (f.get("frame", 0), f.get("name") or f.get("group") or ref)
+            if f.get("required") and key not in groups_done and key not in groups_listed and key not in groups_checked:
+                groups_listed.add(key)
+                res.needs.append((ref, f.get("group") or lab, "no choice in the profile"))
         elif f.get("required") and not f.get("value") and not f.get("checked"):
-            if f.get("type") == "radio" and (f.get("frame", 0), f.get("name") or f.get("group") or ref) in groups_done:
-                continue
             res.needs.append((ref, lab, "no value in the profile"))
     return res
 

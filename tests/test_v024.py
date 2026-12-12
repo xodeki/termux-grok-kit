@@ -16,7 +16,7 @@ class LoaderStrictCsp(unittest.TestCase):
         code = loader_code()
         self.assertIn("new Function('B',c)", code)
         # second way to run the code: an inline <script> element (needs only 'unsafe-inline', not 'unsafe-eval')
-        self.assertIn("s.textContent='window.__tgR=1;(function(B){'+c+", code)
+        self.assertIn("window.__tgR=1;(function(B){'+c+", code)
         self.assertIn("inline script: blocked", code)          # said in the panel when that is refused too
         self.assertIn("delete w.__tgB", code)                   # nothing is left on window
 
@@ -24,7 +24,7 @@ class LoaderStrictCsp(unittest.TestCase):
         code = loader_code()
         self.assertIn("CSP blocked (connect|default)-src", code)
         self.assertIn("CSP blocks localhost: tap Bridge tab", code)
-        self.assertIn("Eval and inline scripts are blocked here: use screen do", code)
+        self.assertIn("inline scripts (CSP / Trusted Types) are blocked here: use screen do", code)
 
     def test_paste_code_uses_a_text_box_not_prompt(self):
         code = loader_code()

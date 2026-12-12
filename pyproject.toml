@@ -1,6 +1,6 @@
 [project]
 name = "termux-grok-kit"
-version = "0.2.4"
+version = "0.2.5"
 description = "Termux/Android tools around the Grok (xAI) API: fill web forms from a profile with a bookmarklet, e-mail OTP helper, Grok mail triage, Shizuku screen agent."
 readme = "README.md"
 license = { text = "MIT" }
