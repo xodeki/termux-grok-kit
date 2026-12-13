@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Install the Termux:Widget shortcuts for the bookmarklet form fill into ~/.shortcuts.
+# Install the Termux:Widget shortcuts (tgfill-chrome, tgfill-brave, otp) into ~/.shortcuts.
 #
 #   bash scripts/install-shortcuts.sh           # copy; existing files are kept (skipped)
 #   bash scripts/install-shortcuts.sh --force   # replace existing files (the old copy is saved as .bak-<time>)
@@ -18,7 +18,7 @@ src="$(cd "$(dirname "$0")" && pwd)/shortcuts"
 dest="${HOME}/.shortcuts"
 mkdir -p "$dest" || exit 1
 
-for name in tgfill-chrome tgfill-brave; do
+for name in tgfill-chrome tgfill-brave otp; do
   if [ ! -f "$src/$name" ]; then
     echo "missing: $src/$name" >&2
     exit 1
@@ -37,4 +37,4 @@ done
 
 echo
 echo "Now refresh Termux:Widget: long-press the widget on the home screen and update it,"
-echo "or remove the widget and add it again. Then tap tgfill-chrome (Chrome) or tgfill-brave (Brave)."
+echo "or remove the widget and add it again. Then tap tgfill-chrome (Chrome), tgfill-brave (Brave) or otp."

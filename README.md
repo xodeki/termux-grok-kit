@@ -93,7 +93,7 @@ The first time, Brave may ask to let the site **see text and images copied to th
 With the Termux:Widget add-on, a home-screen widget can start the server without opening Termux and typing.
 
 ```sh
-bash scripts/install-shortcuts.sh        # copies scripts/shortcuts/tgfill-* to ~/.shortcuts and makes them executable
+bash scripts/install-shortcuts.sh        # copies scripts/shortcuts/* (tgfill-chrome, tgfill-brave, otp) to ~/.shortcuts and makes them executable
 ```
 
 `install-shortcuts.sh` does not overwrite existing shortcuts: it says *kept* and leaves them alone. `bash scripts/install-shortcuts.sh --force` replaces them and saves the old copy as `NAME.bak-<time>`. Afterwards refresh Termux:Widget (long-press the widget on the home screen and update it, or remove it and add it again).
@@ -102,6 +102,7 @@ bash scripts/install-shortcuts.sh        # copies scripts/shortcuts/tgfill-* to 
 * **tgfill-brave** runs `python -m termux_grok form clip --yes`.
 
 `--yes` skips the `Continue? [y/N]` question of the privacy notice. The notice is still printed in the widget session; using the shortcut means you agree to it. The profile chooser still appears when you have several profiles. To always use one profile, edit the copy in `~/.shortcuts` and add `--profile NAME` after `--yes`. The checkout is found at `$TERMUX_GROK_DIR`, else `~/termux-grok-kit`.
+* **otp** (v0.2.6) runs `python -m termux_grok otp` with the same defaults as by hand: it waits up to 300 s for a one-time code in your own mailbox, types it into the focused field (needs Shizuku / `rish`), and vibrates. It takes a wake lock while it waits. Extra arguments are passed on, e.g. edit the copy in `~/.shortcuts` to add `--copy`. The shortcut prints nothing of its own, so the output is exactly what `otp` shows. When `otp` ends, the window waits for Enter (`Press Enter to close.`) so you can read the result before the widget session closes. If you already installed the shortcuts before v0.2.6, run the installer again: existing `tgfill-*` files are kept and only `otp` is added; refresh the widget afterwards.
 
 ## Fallback: `screen do`
 
@@ -539,7 +540,7 @@ termux-grok form clip             # プロフィールを選び、確認。署�
 Termux:Widget アドオンを入れると、Termux を開いて入力しなくても、ホーム画面のウィジェットからサーバーを起動できます。
 
 ```sh
-bash scripts/install-shortcuts.sh        # scripts/shortcuts/tgfill-* を ~/.shortcuts にコピーして実行可能にする
+bash scripts/install-shortcuts.sh        # scripts/shortcuts/*（tgfill-chrome、tgfill-brave、otp）を ~/.shortcuts にコピーして実行可能にする
 ```
 
 `install-shortcuts.sh` は既存のショートカットを上書きしません（*kept* と表示してそのまま残します）。`bash scripts/install-shortcuts.sh --force` で置き換え、古いものは `名前.bak-<日時>` に退避します。入れたあとは Termux:Widget を更新してください（ホーム画面のウィジェットを長押しして更新するか、置き直す）。
@@ -548,6 +549,7 @@ bash scripts/install-shortcuts.sh        # scripts/shortcuts/tgfill-* を ~/.sho
 * **tgfill-brave**（Brave 用）: `python -m termux_grok form clip --yes` を実行します。
 
 `--yes` はプライバシー通知の `Continue? [y/N]` の質問だけを省きます。通知そのものはウィジェットの画面に表示され、ショートカットを使うことで同意したことになります。プロフィールが複数あれば選択画面はそのまま出ます。いつも同じプロフィールを使うなら、`~/.shortcuts` のコピーを編集して `--yes` の後ろに `--profile 名前` を足してください。リポジトリは `$TERMUX_GROK_DIR`、なければ `~/termux-grok-kit` から探します。
+* **otp**（v0.2.6）: `python -m termux_grok otp` を、手で実行するときと同じ既定で動かします。自分のメールボックスに届くワンタイムコードを最大 300 秒待ち、フォーカス中の欄に入力し（Shizuku / `rish` が必要）、振動します。待っている間は wake lock を取ります。追加の引数はそのまま渡るので、たとえば `~/.shortcuts` のコピーを編集して `--copy` を足せます。ショートカット自身は何も出力しないので、表示は `otp` が出すものだけです。`otp` が終わると `Press Enter to close.` と出て Enter を待つので、ウィジェットの画面が閉じる前に結果を読めます。v0.2.6 より前にショートカットを入れた場合は、インストーラーをもう一度実行してください。既存の `tgfill-*` はそのまま残り、`otp` だけが追加されます。そのあとウィジェットを更新してください。
 
 ### 予備: `screen do`
 

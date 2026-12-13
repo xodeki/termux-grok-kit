@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.6
+
+- **Termux:Widget shortcut `otp`.** `scripts/shortcuts/otp` runs `python -m termux_grok otp` with its normal defaults (types the code with Shizuku / `rish`, vibrates, waits up to 300 s), with a wake lock while it waits. Extra arguments are passed on. It prints nothing of its own, so the output is exactly what `otp` shows. At the end it waits for Enter (`Press Enter to close.`) so the result stays readable before the widget session closes.
+- `scripts/install-shortcuts.sh` also installs `otp`. Existing shortcuts are still kept unless `--force`. If you installed the shortcuts before, run it again: only `otp` is added.
+- README (EN / JA): the *Termux:Widget* sections describe `otp`. Tests for the new shortcut.
+
 ## v0.2.5
 
 ARIA-based forms and Trusted Types pages. A phone test on a hosted form (questions and choices drawn with `div role=heading / radio`, CSP with a nonce, `'strict-dynamic'` and `require-trusted-types-for 'script'`) showed the loader fetch the code (`GET /tgfill.js` 200) and then nothing: no panel, no `/v1/map`. Reproduced in headless Chrome with a copy of that kind of page's markup and its real CSP headers (as a `javascript:` navigation, like a bookmark).

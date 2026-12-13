@@ -66,7 +66,7 @@ class Shortcuts(unittest.TestCase):
             r = run()
             self.assertEqual(r.returncode, 0, r.stderr)
             dest = Path(home) / ".shortcuts"
-            for name in ("tgfill-chrome", "tgfill-brave"):
+            for name in ("tgfill-chrome", "tgfill-brave", "otp"):
                 self.assertTrue(os.access(dest / name, os.X_OK))
             self.assertIn("Termux:Widget", r.stdout)
             (dest / "tgfill-chrome").write_text("mine\n")
@@ -85,3 +85,46 @@ class Shortcuts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OtpShortcut(unittest.TestCase):
+    def test_file(self):
+        f = SC / "otp"
+        text = f.read_text()
+        self.assertTrue(text.startswith("#!/data/data/com.termux/files/usr/bin/bash\n"))
+        self.assertIn('python -m termux_grok otp "$@"', text)
+        self.assertIn('${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}', text)
+        self.assertIn("read -r", text)                       # the widget window stays open at the end
+        self.assertIn("termux-wake-lock", text)              # waiting up to 300 s
+        self.assertTrue(os.access(f, os.X_OK))
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        # nothing of its own is printed except the closing prompt; no address, key or token in the file
+        self.assertNotRegex(code, r"[\w.+-]+@[\w-]+\.[\w.]+")   # no e-mail address
+        for bad in ("XAI_API_KEY", "PASSWORD", "cat ", ".env", "--show-source"):
+            self.assertNotIn(bad, code)
+        self.assertEqual([l for l in code.splitlines() if l.strip().startswith(("echo", "printf"))],
+                         ["echo", "printf 'Press Enter to close. '"])
+
+    @unittest.skipUnless(BASH, "bash not found")
+    def test_syntax(self):
+        subprocess.run([BASH, "-n", str(SC / "otp")], check=True)
+
+    @unittest.skipUnless(BASH, "bash not found")
+    def test_installed_and_runs_otp_then_waits_for_enter(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, TERMUX_GROK_DIR=home)
+            subprocess.run([BASH, str(INSTALL)], env=env, capture_output=True, text=True, check=True)
+            dest = Path(home) / ".shortcuts" / "otp"
+            self.assertTrue(os.access(dest, os.X_OK))
+            self.assertEqual(dest.read_text(), (SC / "otp").read_text())
+            bindir = Path(home) / "bin"
+            bindir.mkdir()
+            stub = bindir / "python"
+            stub.write_text('#!/bin/sh\necho "CALL: $*"\nexit 3\n')
+            stub.chmod(0o755)
+            env["PATH"] = str(bindir) + ":" + env["PATH"]
+            r = subprocess.run([BASH, str(dest), "--copy"], env=env, input="\n",
+                               capture_output=True, text=True, timeout=20)
+            self.assertIn("CALL: -m termux_grok otp --copy", r.stdout)
+            self.assertIn("Press Enter to close.", r.stdout)
+            self.assertEqual(r.returncode, 3)                # otp's exit status is kept

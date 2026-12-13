@@ -1,0 +1,15 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux:Widget shortcut: run `otp` (wait for an e-mailed one-time code in your own mailbox).
+# Same defaults as `otp` by hand: types the code into the focused field (needs Shizuku / rish),
+# vibrates when it arrives, waits up to 300 s. Extra arguments are passed on, e.g. --copy.
+# .env is loaded by the CLI itself. The shortcut prints nothing of its own: the output is
+# exactly what `otp` shows. The window stays open at the end so the result can be read.
+cd "${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}" || exit 1
+termux-wake-lock 2>/dev/null
+python -m termux_grok otp "$@"
+rc=$?
+termux-wake-unlock 2>/dev/null
+echo
+printf 'Press Enter to close. '
+read -r _ || true
+exit "$rc"
