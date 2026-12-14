@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.7
+
+- **`otp` reports login and connection problems instead of ending in `timeout`.** A rejected IMAP login (wrong or revoked app password, IMAP disabled) is now printed at once, in English and Japanese, naming the mailbox by its masked address (e.g. `u***@example.com`; never the password) with a hint to check the app password. That mailbox is no longer retried. If every mailbox is rejected, `otp` stops at once with exit code 2. If only some are rejected, the others keep being watched. Connection errors (DNS, refused, TLS, dropped connection) are still retried, but after 3 failures in a row a warning is printed once per mailbox. These messages are also shown with `--quiet`. A genuine no-code wait still ends with `timeout: no code received`.
+- README (EN / JA): short note on these `otp` messages.
+- Tests for the rejected-login path, partial failure with several mailboxes, and connection warnings (local mock IMAP server).
+
 ## v0.2.6
 
 - **Termux:Widget shortcut `otp`.** `scripts/shortcuts/otp` runs `python -m termux_grok otp` with its normal defaults (types the code with Shizuku / `rish`, vibrates, waits up to 300 s), with a wake lock while it waits. Extra arguments are passed on. It prints nothing of its own, so the output is exactly what `otp` shows. At the end it waits for Enter (`Press Enter to close.`) so the result stays readable before the widget session closes.

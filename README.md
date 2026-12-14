@@ -334,6 +334,8 @@ python -m termux_grok otp --only example.com
 
 By default `otp` types the code into the focused field (Shizuku/`rish`) and vibrates when it arrives; `--copy` is off unless you pass `--copy`. Switch to the target app and focus the input field while waiting, so the digits land in the right place. `--no-type` and `--no-vibrate` turn those off; `--no-copy` is accepted but is already the default. If `rish` is not on `PATH` (or typing fails), the code is still printed, vibrate/copy still run, and a warning is written to stderr: `rish not found; skipped typing (use --no-type to silence)`.
 
+If the server rejects the login (wrong or revoked app password, IMAP disabled), `otp` prints a bilingual error naming the account by its masked address, e.g. `u***@example.com` (never the password) and that account is no longer watched. If every account is rejected it stops at once with exit code 2 instead of waiting for the timeout. Other accounts keep being watched. Temporary connection errors are retried as before, but after 3 failures in a row a warning is printed once per account. These messages are also shown with `--quiet`.
+
 Default output never includes your mailbox address (or any other e-mail address), so it is safe to record. `--show-source` adds a final stderr line with the sender's display name and domain plus the subject, for example `(from Pokemon Center (pokemon.co.jp): 【ポケモンセンターオンライン】…)`. It never prints your account address; if an address is shown it is masked (`a***@example.com`).
 
 By default `otp` prints the code on stdout and a timing report on stderr (device-local clock, `HH:MM:SS.mmm`). `--quiet` suppresses the timing report so only the code is printed on stdout; warnings (for example a missing `rish`) may still go to stderr. Example (stderr + stdout):
@@ -731,6 +733,8 @@ python -m termux_grok otp --only example.com
 ```
 
 `otp` の既定は、届いたコードをフォーカス中の欄に入力（Shizuku/`rish`）し、振動もします。`--copy` は付けたときだけコピーします。待っているあいだに入力したいアプリへ切り替えて欄をフォーカスしておいてください。`--no-type` / `--no-vibrate` で無効化できます（`--no-copy` もありますが、コピーはもともとオフです）。`rish` が `PATH` にない（または入力に失敗した）ときは、コード表示と振動・コピーはそのまま行い、標準エラーに `rish not found; skipped typing (use --no-type to silence)` のような警告を出します。
+
+サーバーがログインを拒否したとき（アプリパスワードの誤り・失効、IMAP 無効）は、対象のアドレスをマスクした形（例: `u***@example.com`）で示す日英のエラーを表示し（パスワードは表示しません）、そのアカウントの監視をやめます。すべてのアカウントが拒否された場合は、タイムアウトまで待たずに終了コード 2 で止まります。ほかのアカウントの監視は続きます。一時的な接続エラーはこれまでどおり再試行しますが、3回続けて失敗すると、アカウントごとに1回だけ警告を出します。これらの表示は `--quiet` でも出ます。
 
 既定の出力にはメールアドレスを出さないので、画面収録してもアドレスは写りません。`--show-source` を付けると、最後に送信者の表示名とドメイン、件名を標準エラーへ出します（例: `(from Pokemon Center (pokemon.co.jp): 【ポケモンセンターオンライン】…)`）。自分のアカウントアドレスは出しません。アドレスを出す場合は `a***@example.com` のようにマスクします。
 

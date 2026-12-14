@@ -88,17 +88,27 @@ def cmd_otp(a) -> int:
             f", {getattr(a, 'poll_method', 'noop')}]...",
             file=sys.stderr,
         )
+    # quiet hides timing/status, but connection problems are always reported.
+    health = otp.WatchHealth(accounts)
     res = otp.wait_for_code(
         accounts,
         timeout=a.timeout,
         mode=getattr(a, "mode", "hybrid"),
         mailbox=getattr(a, "mailbox", "INBOX"),
         poll_method=getattr(a, "poll_method", "noop"),
+        health=health,
     )
     if not res:
         if rish_thread is not None:
             rish_thread.join(timeout=2)
         _close_rish(rish_holder.get("shell"))
+        if health.all_auth_failed:
+            print(
+                "stopped: IMAP login was rejected for every account (see above) / "
+                "停止: すべてのアカウントで IMAP ログインが拒否されました（上を参照）",
+                file=sys.stderr,
+            )
+            return 2
         print("timeout: no code received", file=sys.stderr)
         return 1
     # Print the code first so a slow clipboard never delays seeing it.

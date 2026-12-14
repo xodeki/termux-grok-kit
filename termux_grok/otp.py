@@ -125,6 +125,85 @@ def _scan_new_uids(
     return False
 
 
+NET_WARN_AFTER = 3  # consecutive connection failures before the one-time warning
+
+
+class WatchHealth:
+    """Tracks per-account connection trouble so otp never fails silently.
+
+    * Login rejected (MailAuthError): permanent. The account is reported once
+      (bilingual, with the masked address but never the password) and its watchers stop.
+      Other accounts keep being watched. When every account is rejected, STOP is
+      set so the wait ends at once instead of running to the timeout.
+    * Other errors (network, DNS, TLS, dropped connection): retried as before, but
+      after NET_WARN_AFTER failures in a row a warning is printed once per account.
+    """
+
+    def __init__(self, accounts: list, quiet: bool = False, stream=None):
+        import sys
+        self.stream = stream if stream is not None else sys.stderr
+        self.quiet = quiet
+        self.total = len(accounts)
+        self.lock = threading.Lock()
+        self.auth_failed: dict[str, str] = {}
+        self.net_streak: dict[str, int] = {}
+        self.net_warned: set[str] = set()
+
+    def _say(self, text: str) -> None:
+        if not self.quiet:
+            print(text, file=self.stream, flush=True)
+
+    def failed(self, acct, exc: BaseException) -> bool:
+        """Record a failure. Return True if this account must stop being watched."""
+        key = acct.user.strip().lower()
+        if isinstance(exc, mail.MailAuthError) or mail.is_auth_error(exc):
+            with self.lock:
+                if key in self.auth_failed:
+                    return True
+                self.auth_failed[key] = type(exc).__name__
+                raw = exc.args[0] if exc.args else ""
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = bytes(raw).decode("utf-8", "replace")
+                reason = " ".join(str(raw).split()).strip("b'")[:160]
+                pw = getattr(acct, "password", "") or ""
+                if pw and pw in reason:
+                    reason = reason.replace(pw, "****")
+                self._say(
+                    f"error: IMAP login rejected for {mail.mask_email(acct.user)}"
+                    + (f" ({reason})" if reason else "")
+                    + "\n"
+                    "  Check the app password (wrong or revoked?) and that IMAP is enabled for this account.\n"
+                    f"エラー: {mail.mask_email(acct.user)} の IMAP ログインが拒否されました"
+                    + (f"（{reason}）" if reason else "")
+                    + "\n"
+                    "  アプリパスワード（誤り・失効）と、このアカウントで IMAP が有効かを確認してください。"
+                )
+                if len(self.auth_failed) >= self.total:
+                    STOP.set()
+            return True
+        with self.lock:
+            n = self.net_streak.get(key, 0) + 1
+            self.net_streak[key] = n
+            if n >= NET_WARN_AFTER and key not in self.net_warned:
+                self.net_warned.add(key)
+                kind = type(exc).__name__
+                self._say(
+                    f"warning: cannot connect to the mail server for {mail.mask_email(acct.user)} "
+                    f"({kind}); still retrying\n"
+                    f"警告: {mail.mask_email(acct.user)} のメールサーバーに接続できません（{kind}）。再試行を続けます"
+                )
+        return False
+
+    def ok(self, acct) -> None:
+        key = acct.user.strip().lower()
+        with self.lock:
+            self.net_streak[key] = 0
+
+    @property
+    def all_auth_failed(self) -> bool:
+        return self.total > 0 and len(self.auth_failed) >= self.total
+
+
 def _watch(
     acct: mail.Account,
     timeout: float,
@@ -136,6 +215,7 @@ def _watch(
     opener,
     fallback_to_poll: bool,
     poll_method: str = "noop",
+    health: "WatchHealth | None" = None,
 ) -> None:
     deadline = time.time() + timeout
     m = None
@@ -148,6 +228,8 @@ def _watch(
                 if m is None:
                     m = opener(acct, mailbox)
                     nxt = mail.uidnext(m, mailbox)
+                    if health is not None:
+                        health.ok(acct)
                     if use_idle:
                         use_idle = mail.supports_idle(m)
                         if not use_idle:
@@ -197,13 +279,15 @@ def _watch(
                 if _scan_new_uids(m, nxt, new, acct, result, lock, detected_via=via):
                     return
                 nxt = new
-            except Exception:
+            except Exception as e:
                 try:
                     if m:
                         m.logout()
                 except Exception:
                     pass
                 m = None
+                if health is not None and health.failed(acct, e):
+                    return  # login rejected: permanent, this watcher stops
                 time.sleep(1.0)
     finally:
         try:
@@ -221,6 +305,7 @@ def wait_for_code(
     mailbox: str = "INBOX",
     opener=None,
     poll_method: str = "noop",
+    health: "WatchHealth | None" = None,
 ) -> dict | None:
     """Watch all accounts in parallel; return a result dict or None on timeout.
 
@@ -251,18 +336,18 @@ def wait_for_code(
         if mode == "hybrid":
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False, poll_method),
+                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False, poll_method, health),
                 daemon=True,
             ))
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False, poll_method),
+                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False, poll_method, health),
                 daemon=True,
             ))
         else:
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle", poll_method),
+                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle", poll_method, health),
                 daemon=True,
             ))
     for t in threads:

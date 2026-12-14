@@ -144,9 +144,34 @@ def quote_mailbox(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+class MailAuthError(Exception):
+    """The server rejected the login (wrong / revoked app password, IMAP off).
+
+    Permanent: retrying cannot succeed. The message never contains the password.
+    """
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """True when an exception means the server rejected the credentials.
+
+    imaplib raises IMAP4.error when LOGIN is answered with NO/BAD. IMAP4.abort
+    (a dropped connection) is a subclass of IMAP4.error but is transient.
+    """
+    return isinstance(exc, imaplib.IMAP4.error) and not isinstance(exc, imaplib.IMAP4.abort)
+
+
 def connect(acct: Account, mailbox: str = "INBOX") -> imaplib.IMAP4:
     m = imaplib.IMAP4_SSL(acct.host)
-    m.login(acct.user, acct.password)
+    try:
+        m.login(acct.user, acct.password)
+    except imaplib.IMAP4.error as e:
+        try:
+            m.shutdown()
+        except Exception:
+            pass
+        if is_auth_error(e):
+            raise MailAuthError(str(e)) from None
+        raise
     box = (mailbox or "INBOX").strip() or "INBOX"
     typ, _ = m.select(quote_mailbox(box), readonly=True)
     if typ != "OK":
