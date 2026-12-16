@@ -355,6 +355,8 @@ The breakdown line is in the device-local timezone. `mail` is the message `Date`
 
 Measured on a real phone: delivery about 1 s, detect about 5.7 s (a Gmail-side floor; `noop` and `examine` were identical), print + type under 0.2 s.
 
+`stages: noticed …, fetch+read …s` (v0.2.8) splits the time after the mailbox change was noticed into fetching and reading the message, so a slow fetch can be told apart from a late notification. Since v0.2.8 `otp` prints the code as soon as it is found and closes the watcher connections in the background, instead of waiting for them to log out. It also treats a new `EXISTS` count reported after `NOOP` or pushed during IDLE as a new message, even when `STATUS UIDNEXT` still shows an older value.
+
 `typed in …` is shown only when typing actually succeeded. `printed` is the time from detecting the code to writing it to stdout (the code is always printed first). `--copy` runs `termux-clipboard-set` in a **background thread**; `total` does not wait for it, and `copied in …` is printed when the copy finishes. Termux:API clipboard writes often take **1–3 seconds** (sometimes more on a cold start) — that floor is the plugin, not this script.
 
 Startup never reads or writes the clipboard (a write would trigger Android's copy toast; on Android 13+ a read can show a “pasted from” toast). `--copy` may pre-start Termux:API with a harmless `termux-battery-status` call only.
@@ -754,6 +756,8 @@ total 8.37s
 内訳は端末のローカル時区です。`mail` はメールの `Date` ヘッダー（送信側が書いた時刻、秒精度）、`gmail` は IMAP の `INTERNALDATE`（メールボックスに届いた時刻、同じく秒精度）です。`(+Ns delivery)` は送信側MTAからGmailまでの配送遅延で、**クライアント側では短くできません**。`(+Ns detect)` はメールボックス到着から、このツールが新しいUIDに気づくまでの時間です。ヘッダーの時区は端末時計に変換します。
 
 実機での目安: 配送は約1秒、検知は約5.7秒（Gmail側の下限で、`noop` と `examine` は同じ）、表示と入力は0.2秒未満です。
+
+`stages: noticed …, fetch+read …s`（v0.2.8）は、メールボックスの変化に気づいてから、メッセージの取得と読み取りにかかった時間を分けて表示します。取得が遅いのか、通知が遅いのかを見分けられます。v0.2.8 から、`otp` はコードが見つかった時点ですぐに表示し、監視用の接続はバックグラウンドで閉じます（ログアウトを待ちません）。また、`NOOP` のあとや IDLE 中に新しい `EXISTS` 件数が知らされた場合は、`STATUS UIDNEXT` が古い値のままでも新着として確認します。
 
 `typed in …` は入力に実際に成功したときだけ出ます。`printed` はコードを検知してから標準出力に出すまでの時間です（コードは必ず先に表示します）。`--copy` の `termux-clipboard-set` は**バックグラウンド**で走り、`total` はそれを待ちません。`copied in …` はコピーが終わったときに出ます。Termux:API のクリップボード書き込みはたいてい **1〜3秒** かかります（初回はさらに長いこともあります）。これはプラグイン側の時間です。
 

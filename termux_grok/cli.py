@@ -145,6 +145,7 @@ def cmd_otp(a) -> int:
             mail_date=res.get("date") or "",
             internaldate=res.get("internaldate"),
             detected_via=res.get("detected_via"),
+            noticed_at=res.get("noticed_at"),
         ):
             print(line, file=sys.stderr)
         if getattr(a, "show_source", False):

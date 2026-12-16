@@ -177,6 +177,7 @@ def connect(acct: Account, mailbox: str = "INBOX") -> imaplib.IMAP4:
     if typ != "OK":
         raise RuntimeError(f"could not select mailbox {box!r}")
     setattr(m, "_mailbox", box)
+    remember_exists(m)
     return m
 
 
@@ -191,6 +192,24 @@ def uidnext(m: imaplib.IMAP4, mailbox: str | None = None) -> int:
     if not match:
         raise RuntimeError(f"UIDNEXT not found in {blob!r}")
     return int(match.group(1))
+
+
+def exists_count(m: imaplib.IMAP4) -> int | None:
+    """Latest untagged `* n EXISTS` seen on this connection, or None."""
+    items = m.untagged_responses.get("EXISTS") or []
+    for raw in reversed(items):
+        blob = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode()
+        match = re.search(rb"(\d+)", blob)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def remember_exists(m: imaplib.IMAP4) -> None:
+    """Store the EXISTS count from the last SELECT/EXAMINE/NOOP on this connection."""
+    n = exists_count(m)
+    if n is not None:
+        setattr(m, "_exists", n)
 
 
 def uidnext_from_responses(m: imaplib.IMAP4) -> int | None:
@@ -222,6 +241,13 @@ def parse_search_uids(data) -> list[int]:
     return uids
 
 
+def exists_grew(m: imaplib.IMAP4) -> bool:
+    """True if the EXISTS count on this connection is higher than the remembered one."""
+    prev = getattr(m, "_exists", None)
+    now = exists_count(m)
+    return prev is not None and now is not None and now > prev
+
+
 POLL_METHODS = ("noop", "examine", "status")
 
 
@@ -248,12 +274,20 @@ def poll_uidnext(
         typ, _ = m.noop()
         if typ != "OK":
             raise RuntimeError("NOOP failed")
-        return uidnext(m, box)
+        # NOOP makes the server report pending mailbox changes (`* n EXISTS`).
+        # Use that count as well, in case the STATUS reply is a stale cached value.
+        grew = exists_grew(m)
+        remember_exists(m)
+        nxt = uidnext(m, box)
+        if grew and since_uid and nxt <= since_uid:
+            return since_uid + 1
+        return nxt
     if method == "examine":
         typ, _ = m.select(quote_mailbox(box), readonly=True)
         if typ != "OK":
             raise RuntimeError(f"EXAMINE {box!r} failed")
         setattr(m, "_mailbox", box)
+        remember_exists(m)
         got = uidnext_from_responses(m)
         if got is not None:
             return got

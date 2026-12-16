@@ -52,6 +52,13 @@ class MockIMAPServer:
         self.examine_calls = 0
         self.status_cached = False
         self._status_view = 1
+        # Optional behaviours for latency tests (off by default):
+        self.status_always_stale = False  # STATUS UIDNEXT never moves past its first value
+        self.noop_reports_exists = True   # NOOP answers with the current `* n EXISTS`
+        self.logout_delay = 0.0          # slow LOGOUT reply
+        self.push_on_silent_add = False  # silent_add() also pushes EXISTS to IDLE sessions
+        self.fetch_hidden = False        # UID FETCH finds nothing (message not readable yet)
+        self._idle_conns: list = []
 
     def start(self):
         self._thread.start()
@@ -74,6 +81,13 @@ class MockIMAPServer:
             self.exists += 1
             self.uidnext += 1
             # STATUS cache stays stale unless a cache-busting command runs.
+            conns = list(self._idle_conns) if self.push_on_silent_add else []
+            exists = self.exists
+        for c in conns:
+            try:
+                c.sendall(f"* {exists} EXISTS\r\n".encode())
+            except OSError:
+                pass
 
     def _run(self):
         try:
@@ -169,12 +183,14 @@ class MockIMAPServer:
                     exists = self.exists
                     nxt = self.uidnext
                     self._status_view = nxt
-                send(f"* {exists} EXISTS\r\n".encode())
+                    report = self.noop_reports_exists
+                if report:
+                    send(f"* {exists} EXISTS\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "STATUS":
                 with self.lock:
                     self.status_calls += 1
-                    nxt = self._status_view if self.status_cached else self.uidnext
+                    nxt = self._status_view if (self.status_cached or self.status_always_stale) else self.uidnext
                 send(f"* STATUS INBOX (UIDNEXT {nxt})\r\n".encode())
                 send(f"{tag} OK done\r\n".encode())
             elif verb == "IDLE":
@@ -182,6 +198,8 @@ class MockIMAPServer:
                     send(f"{tag} NO IDLE not supported\r\n".encode())
                     continue
                 send(b"+ idling\r\n")
+                with self.lock:
+                    self._idle_conns.append(conn)
                 while not self._stop.is_set():
                     if self.inject.is_set():
                         with self.lock:
@@ -223,6 +241,9 @@ class MockIMAPServer:
                 uid_s = rest2.split()[0]
                 uid = int(uid_s)
                 self.fetches.append(uid)
+                if self.fetch_hidden:
+                    send(f"{tag} OK fetched\r\n".encode())
+                    continue
                 with self.lock:
                     exists = self.exists or 1
                     idate = f'INTERNALDATE "{self.internaldate}" '
@@ -246,6 +267,8 @@ class MockIMAPServer:
                     )
                 send(payload)
             elif verb == "LOGOUT":
+                if self.logout_delay:
+                    time.sleep(self.logout_delay)
                 send(b"* BYE\r\n")
                 send(f"{tag} OK done\r\n".encode())
                 return

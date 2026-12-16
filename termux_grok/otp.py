@@ -62,6 +62,7 @@ def format_timing_report(
     mail_date: str | None = None,
     internaldate: float | None = None,
     detected_via: str | None = None,
+    noticed_at: float | None = None,
 ) -> list[str]:
     """Human-readable timing lines (no account addresses)."""
     lines = [
@@ -86,6 +87,12 @@ def format_timing_report(
             f"({received_at - detect_from:+.1f}s detect{via})"
         )
         lines.append(" → ".join(parts))
+    if noticed_at is not None and noticed_at <= received_at:
+        # Split our own share: noticing the change vs. fetching and reading the message.
+        lines.append(
+            f"stages: noticed {format_local_time(noticed_at)}, "
+            f"fetch+read {received_at - noticed_at:.2f}s"
+        )
     if printed_s is not None:
         lines.append(f"printed in {printed_s:.2f}s")
     if copy_s is not None:
@@ -99,17 +106,26 @@ def format_timing_report(
 def _scan_new_uids(
     m, nxt: int, new: int, acct, result: dict, lock: threading.Lock,
     detected_via: str | None = None,
-) -> bool:
-    """Fetch UIDs (newest first). Return True if a code was stored and STOP set."""
+    noticed_at: float | None = None,
+    stop: threading.Event | None = None,
+) -> tuple[bool, bool]:
+    """Fetch UIDs (newest first). Return (found_code, fetched_any_message).
+
+    noticed_at: when the watcher saw the mailbox change (before fetching).
+    fetched_any_message is False when none of the new UIDs could be read yet.
+    """
+    fetched_any = False
     for uid in range(new - 1, nxt - 1, -1):
         msg = mail.fetch_message(m, uid)
         if msg is None:
             continue
+        fetched_any = True
         code = mail.extract_code(mail.subject_of(msg), mail.body_text(msg))
         if not code:
             continue
+        stop = STOP if stop is None else stop
         with lock:
-            if not STOP.is_set():
+            if not stop.is_set():
                 result.update(
                     code=code,
                     account=acct.user,
@@ -119,12 +135,14 @@ def _scan_new_uids(
                     internaldate=getattr(msg, "_internaldate_ts", None),
                     received_at=time.time(),
                     detected_via=detected_via,
+                    noticed_at=noticed_at,
                 )
-                STOP.set()
-        return True
-    return False
+                stop.set()
+        return True, True
+    return False, fetched_any
 
 
+PENDING_RETRY_WINDOW = 10.0  # IDLE watcher re-checks this long when a pushed change is not readable yet
 NET_WARN_AFTER = 3  # consecutive connection failures before the one-time warning
 
 
@@ -139,7 +157,8 @@ class WatchHealth:
       after NET_WARN_AFTER failures in a row a warning is printed once per account.
     """
 
-    def __init__(self, accounts: list, quiet: bool = False, stream=None):
+    def __init__(self, accounts: list, quiet: bool = False, stream=None,
+                 stop: threading.Event | None = None):
         import sys
         self.stream = stream if stream is not None else sys.stderr
         self.quiet = quiet
@@ -148,6 +167,8 @@ class WatchHealth:
         self.auth_failed: dict[str, str] = {}
         self.net_streak: dict[str, int] = {}
         self.net_warned: set[str] = set()
+        # Stop signal of the current wait_for_code run (set per run, see wait_for_code).
+        self.stop = STOP if stop is None else stop
 
     def _say(self, text: str) -> None:
         if not self.quiet:
@@ -179,7 +200,7 @@ class WatchHealth:
                     "  アプリパスワード（誤り・失効）と、このアカウントで IMAP が有効かを確認してください。"
                 )
                 if len(self.auth_failed) >= self.total:
-                    STOP.set()
+                    self.stop.set()
             return True
         with self.lock:
             n = self.net_streak.get(key, 0) + 1
@@ -216,14 +237,21 @@ def _watch(
     fallback_to_poll: bool,
     poll_method: str = "noop",
     health: "WatchHealth | None" = None,
+    stop: threading.Event | None = None,
 ) -> None:
+    stop = STOP if stop is None else stop
     deadline = time.time() + timeout
     m = None
     nxt = 0
     use_idle = mode == "idle"
     via = "idle" if mode == "idle" else "poll"
+    noticed_at = None
+    probed = False
+    pending = False  # a change was seen but its new UID could not be fetched yet
+    pending_new = 0
+    pending_since = 0.0
     try:
-        while not STOP.is_set() and time.time() < deadline:
+        while not stop.is_set() and time.time() < deadline:
             try:
                 if m is None:
                     m = opener(acct, mailbox)
@@ -239,12 +267,59 @@ def _watch(
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     break
+                if pending and not use_idle:
+                    # The poll saw a change but the new message was not readable yet.
+                    found, fetched = _scan_new_uids(
+                        m, nxt, nxt + 1, acct, result, lock,
+                        detected_via=via, noticed_at=noticed_at,
+                        stop=stop)
+                    if found:
+                        return
+                    if fetched:
+                        pending = False
+                        nxt = nxt + 1
+                        if pending_new > nxt:
+                            pending = True  # more announced UIDs remain
+                        else:
+                            pending_new = 0
+                    elif time.time() - pending_since > PENDING_RETRY_WINDOW:
+                        pending = False  # give up re-reading; do not stall on a UID gap
+                        nxt = max(nxt, pending_new)
+                        pending_new = 0
+                    elif stop.wait(poll):
+                        break
+                    continue
+                elif pending:
+                    # IDLE reported a change whose message was not readable yet.
+                    # Re-check for a short while before going back into IDLE.
+                    pending = False
+                    retry_end = min(pending_since + PENDING_RETRY_WINDOW, deadline)
+                    while not stop.is_set() and time.time() < retry_end:
+                        if stop.wait(poll):
+                            break
+                        new = mail.uidnext(m, mailbox)
+                        if new <= nxt:
+                            new = nxt + 1
+                        found, fetched = _scan_new_uids(
+                            m, nxt, max(new, nxt + 1), acct, result, lock,
+                            detected_via=via, noticed_at=noticed_at,
+                        stop=stop)
+                        if found:
+                            return
+                        if fetched:
+                            nxt = max(new, nxt + 1)
+                            break
+                    else:
+                        if not stop.is_set():
+                            nxt = max(nxt, pending_new)  # window over: do not stall on a gap
+                    pending_new = 0
+                    continue
                 if use_idle:
                     try:
                         changed = mail.idle_wait(
                             m,
                             timeout=min(remaining, mail.IDLE_SLICE),
-                            should_stop=STOP.is_set,
+                            should_stop=stop.is_set,
                         )
                     except mail.IdleUnsupported:
                         if not fallback_to_poll:
@@ -255,29 +330,51 @@ def _watch(
                     # Pure IDLE: only inspect UIDNEXT after an EXISTS-style push.
                     if not changed:
                         continue
+                    noticed_at = time.time()
                     new = mail.uidnext(m, mailbox)
+                    if new <= nxt and via == "idle":
+                        # The server pushed EXISTS, so something changed even if
+                        # STATUS UIDNEXT is still a stale value: probe the next UID.
+                        new = nxt + 1
+                        probed = True
+                    else:
+                        probed = False
                 else:
                     end_cycle = time.time() + min(60.0, remaining)
                     saw = False
                     new = nxt
-                    while not STOP.is_set() and time.time() < end_cycle:
+                    while not stop.is_set() and time.time() < end_cycle:
                         new = mail.poll_uidnext(
                             m, mailbox, method=poll_method, since_uid=nxt,
                         )
                         if new > nxt:
+                            noticed_at = time.time()
                             saw = True
                             break
-                        time.sleep(poll)
+                        if stop.wait(poll):  # interruptible sleep
+                            break
                     if not saw:
-                        if STOP.is_set() or time.time() >= deadline:
+                        if stop.is_set() or time.time() >= deadline:
                             break
                         continue
-                if STOP.is_set():
+                if stop.is_set():
                     break
                 if new <= nxt:
                     continue
-                if _scan_new_uids(m, nxt, new, acct, result, lock, detected_via=via):
+                found, fetched = _scan_new_uids(m, nxt, new, acct, result, lock, detected_via=via,
+                                                noticed_at=noticed_at, stop=stop)
+                if found:
                     return
+                probed = False
+                if not fetched:
+                    # The change was announced but no new message could be read yet:
+                    # do not skip past it (bounded by PENDING_RETRY_WINDOW).
+                    if not pending:
+                        pending_since = time.time()
+                    pending = True
+                    pending_new = max(pending_new, new)
+                    continue
+                pending = False
                 nxt = new
             except Exception as e:
                 try:
@@ -288,7 +385,7 @@ def _watch(
                 m = None
                 if health is not None and health.failed(acct, e):
                     return  # login rejected: permanent, this watcher stops
-                time.sleep(1.0)
+                stop.wait(1.0)
     finally:
         try:
             if m:
@@ -315,8 +412,13 @@ def wait_for_code(
     earlier Termux helper), "examine", or "status".
     opener(acct, mailbox) may be injected in tests; default is mail.connect.
     """
+    # One stop signal per run: watchers of an earlier run may still be closing
+    # their connections in the background and must not stop or be stopped by this run.
+    stop = threading.Event()
     STOP.clear()
     result: dict = {}
+    if health is not None:
+        health.stop = stop
     lock = threading.Lock()
     mode = (mode or "hybrid").lower()
     if mode not in ("hybrid", "idle", "poll"):
@@ -336,24 +438,32 @@ def wait_for_code(
         if mode == "hybrid":
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False, poll_method, health),
+                args=(a, timeout, poll, result, lock, "idle", mailbox, _open, False, poll_method, health, stop),
                 daemon=True,
             ))
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False, poll_method, health),
+                args=(a, timeout, poll, result, lock, "poll", mailbox, _open, False, poll_method, health, stop),
                 daemon=True,
             ))
         else:
             threads.append(threading.Thread(
                 target=_watch,
-                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle", poll_method, health),
+                args=(a, timeout, poll, result, lock, mode, mailbox, _open, mode == "idle", poll_method, health, stop),
                 daemon=True,
             ))
     for t in threads:
         t.start()
-    for t in threads:
-        t.join(timeout + 5)
+    # Return as soon as a code is stored (or every watcher has stopped).
+    # Joining every thread here made printing wait for the slowest watcher's
+    # IDLE DONE + LOGOUT round trips. The watchers are daemon threads and close
+    # their connections in the background.
+    end = time.time() + timeout + 5
+    while not result and time.time() < end:
+        if stop.wait(0.05):
+            break  # code stored, or every login rejected
+        if not any(t.is_alive() for t in threads):
+            break
     return result or None
 
 

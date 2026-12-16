@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.8
+
+- **`otp` prints the code as soon as it is found.** Before, `otp` waited for every watcher connection to leave IDLE and log out before printing, so a slow `DONE` / `LOGOUT` reply delayed `printed in …`, typing and `total`. The watchers now close their connections in the background, and each run has its own stop signal so a later wait in the same process is not affected.
+- **`otp` also uses `EXISTS` reports.** When the server reports a new message count (`* n EXISTS`) after `NOOP` on the poll connection, or pushes it during IDLE, `otp` checks the next UID even if `STATUS UIDNEXT` still returns an older value. If a new UID is announced but cannot be read yet, it is retried for up to 10 s instead of being skipped.
+- **`otp` timing report:** a new `stages:` line shows when the mailbox change was noticed and how long fetching and reading the message took (`fetch+read`).
+- README (EN / JA): notes on the `stages:` line and printing without waiting for watcher shutdown.
+
 ## v0.2.7
 
 - **`otp` reports login and connection problems instead of ending in `timeout`.** A rejected IMAP login (wrong or revoked app password, IMAP disabled) is now printed at once, in English and Japanese, naming the mailbox by its masked address (e.g. `u***@example.com`; never the password) with a hint to check the app password. That mailbox is no longer retried. If every mailbox is rejected, `otp` stops at once with exit code 2. If only some are rejected, the others keep being watched. Connection errors (DNS, refused, TLS, dropped connection) are still retried, but after 3 failures in a row a warning is printed once per mailbox. These messages are also shown with `--quiet`. A genuine no-code wait still ends with `timeout: no code received`.
