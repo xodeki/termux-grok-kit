@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.9
+
+- **Brave on Android uses `form serve`.** Tested on one Android phone, Dec 2026, no settings changed: `form serve` and the `tgfill` bookmarklet filled the form in Brave. The Termux:Widget shortcut `tgfill-brave` now starts `python -m termux_grok form serve --yes` like `tgfill-chrome` (with a wake lock while it runs). `form clip` stays available as a fallback for when the page cannot reach Termux (for example an older Brave build or a site that blocks `127.0.0.1`).
+- The loader's failure panel now offers clipboard mode as a fallback ("If the page cannot reach Termux: fallback: run termux-grok form clip, come back, tap again.") instead of naming Brave as the clipboard-only browser.
+- README (EN / JA): Brave sections rewritten for `form serve`, clipboard mode kept as a documented fallback, earlier research marked as older info.
+
 ## v0.2.8
 
 - **`otp` prints the code as soon as it is found.** Before, `otp` waited for every watcher connection to leave IDLE and log out before printing, so a slow `DONE` / `LOGOUT` reply delayed `printed in …`, typing and `total`. The watchers now close their connections in the background, and each run has its own stop signal so a later wait in the same process is not affected.

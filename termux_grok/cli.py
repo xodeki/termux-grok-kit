@@ -623,7 +623,7 @@ def cmd_form_clip(a) -> int:
             return sys.stdin.readline() != ""
         return False
 
-    print("termux-grok form clip: clipboard mode (no localhost needed; for Brave on Android). "
+    print("termux-grok form clip: clipboard mode (no localhost needed; fallback when the page cannot reach Termux). "
           "Enter = copy the code again, Ctrl+C = stop.", file=sys.stderr, flush=True)
     try:
         form.clip_loop(cfg["token"], mapper, keypress=keypress if sys.stdin.isatty() else None,
@@ -871,7 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     fc.set_defaults(fn=cmd_form_copy_code)
     fv = fs.add_parser("serve", help="local server for the bookmarklet (127.0.0.1 only)")
     fm2 = fs.add_parser("map", help="copy/paste mode: map form data from the clipboard, put the result back")
-    fl = fs.add_parser("clip", help="clipboard mode for browsers that block localhost (Brave on Android): "
+    fl = fs.add_parser("clip", help="clipboard mode, fallback when the page cannot reach Termux (e.g. some Brave builds): "
                                     "keeps the signed code on the clipboard and maps form data that appears there")
     fl.add_argument("--interval", type=float, default=1.0, help="seconds between clipboard checks (default 1)")
     fl.set_defaults(fn=cmd_form_clip)

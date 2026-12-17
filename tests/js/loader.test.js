@@ -190,7 +190,7 @@ test('Shields-like block (fetch and script fail) -> panel names both steps, over
   const t = panel(p.w).textContent;
   assert.match(t, /fetch: TypeError: Failed to fetch/);
   assert.match(t, /script tag: load error/);
-  assert.match(t, /Brave: run termux-grok form clip/);
+  assert.match(t, /fallback: run termux-grok form clip/);
   assert.match(t, /overlay \/ bubble apps \(chat bubbles, screen filters\)/);
   assert.ok(btn(p.w, 'Bridge tab') && btn(p.w, 'Paste code') && btn(p.w, 'Close'));
   btn(p.w, 'Close').click();
@@ -252,7 +252,7 @@ test('strict CSP: the panel says Bridge tab first; the bridge tab fills the form
   assert.match(t, /CSP blocked script-src-elem/);
   assert.match(t, /script tag: load error/);
   assert.match(t, /This site's CSP blocks localhost: tap Bridge tab/);
-  assert.doesNotMatch(t, /Brave: run termux-grok form clip/);
+  assert.doesNotMatch(t, /fallback: run termux-grok form clip/);
   const names = [...panel(p.w).querySelectorAll('button')].map((b) => b.textContent);
   assert.deepEqual(names, ['Bridge tab', 'Paste code', 'Close']);
   btn(p.w, 'Bridge tab').click();

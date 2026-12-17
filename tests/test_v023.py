@@ -41,7 +41,7 @@ class FormArgs(unittest.TestCase):
 
 class Shortcuts(unittest.TestCase):
     def test_files(self):
-        for name, cmd in (("tgfill-chrome", "form serve --yes"), ("tgfill-brave", "form clip --yes")):
+        for name, cmd in (("tgfill-chrome", "form serve --yes"), ("tgfill-brave", "form serve --yes")):
             f = SC / name
             text = f.read_text()
             self.assertTrue(text.startswith("#!/data/data/com.termux/files/usr/bin/bash\n"))
@@ -49,7 +49,7 @@ class Shortcuts(unittest.TestCase):
             self.assertIn('${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}', text)
             self.assertTrue(os.access(f, os.X_OK), name)
         self.assertIn("termux-wake-lock", (SC / "tgfill-chrome").read_text())
-        self.assertNotIn("termux-wake-lock", (SC / "tgfill-brave").read_text())
+        self.assertIn("termux-wake-lock", (SC / "tgfill-brave").read_text())
         self.assertTrue(os.access(INSTALL, os.X_OK))
 
     @unittest.skipUnless(BASH, "bash not found")

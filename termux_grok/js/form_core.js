@@ -737,7 +737,7 @@ var TG = (function () {
       [['Copy form data', copy], ['Paste & fill', go]]);
   }
 
-  // Clipboard mode (no localhost, e.g. Brave on Android): copy the form data for `termux-grok form clip`.
+  // Clipboard mode (no localhost; fallback when the page cannot reach Termux): copy the form data for `termux-grok form clip`.
   function clipMode(cfg, schema) {
     var json = JSON.stringify(schema);
     var p = navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(json) : Promise.reject(0);

@@ -5,7 +5,7 @@
  *
  * 1. fetch http://127.0.0.1:PORT/tgfill.js (token header) and run it
  *    (new Function; if the page forbids eval: an inline <script> element, which only needs 'unsafe-inline')
- * 1b. if fetch fails (Brave Android blocks a page's requests to 127.0.0.1; a CSP with connect-src does
+ * 1b. if fetch fails (the page cannot reach 127.0.0.1, e.g. some Brave builds; a CSP with connect-src does
  *    the same): the clipboard, if it holds code signed by `termux-grok form clip` (or `form copy-code`)
  *    (HMAC-SHA256, key = the token)
  * 2. if eval and inline scripts are blocked or there is no signed code: <script src=".../tgfill.js?t=TOKEN">
@@ -44,7 +44,7 @@ b.concat([['Close',function(){x.remove();}]]).forEach(function(b){var e=d.create
 d.documentElement.appendChild(x);return t;}
 function M(){
 var X=/CSP blocked (connect|default)-src/.test(E.join());
-L('termux-grok: no code loaded\n- '+E.join('\n- ')+(V?'\nEval, inline scripts (CSP / Trusted Types) are blocked here: use screen do.':(X?'\nThis site\'s CSP blocks localhost: tap Bridge tab (a 2nd tab), then come back here.':'\nAndroid: close overlay / bubble apps (chat bubbles, screen filters), tap again, Allow. Chrome: allow local network access. Brave: run termux-grok form clip, come back, tap again. Or:')),
+L('termux-grok: no code loaded\n- '+E.join('\n- ')+(V?'\nEval, inline scripts (CSP / Trusted Types) are blocked here: use screen do.':(X?'\nThis site\'s CSP blocks localhost: tap Bridge tab (a 2nd tab), then come back here.':'\nAndroid: close overlay / bubble apps (chat bubbles, screen filters), tap again, Allow. Chrome: allow local network access. If the page cannot reach Termux: fallback: run termux-grok form clip, come back, tap again. Or:')),
 V?[]:[['Bridge tab',W],['Paste code',function(){C(0);}]]);
 }
 function W(){
