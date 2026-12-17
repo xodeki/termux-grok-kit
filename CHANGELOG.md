@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.10
+
+- **One `form serve` shortcut.** `scripts/shortcuts/tgfill-serve` (Chrome / Firefox / Brave) replaces `tgfill-chrome` and `tgfill-brave`: it takes a Termux wake lock and runs `python -m termux_grok form serve --yes`. A new `scripts/shortcuts/tgfill-clip` runs `python -m termux_grok form clip --yes`, the clipboard-mode fallback.
+- **`install-shortcuts.sh`** installs `tgfill-serve`, `tgfill-clip` and `otp`. Backups made by `--force` now go to the hidden folder `~/.shortcuts/.backup/`, which Termux:Widget does not list (it skips files and folders whose name starts with a dot). Old `tgfill-chrome` / `tgfill-brave` shortcuts, and `*.bak-*` files of these shortcuts left in `~/.shortcuts` by earlier `--force` runs, are moved there. Other files in `~/.shortcuts` are not touched.
+- README (EN / JA): Termux:Widget section updated for the new shortcuts and backup folder.
+
 ## v0.2.9
 
 - **Brave on Android uses `form serve`.** Tested on one Android phone, Dec 2026, no settings changed: `form serve` and the `tgfill` bookmarklet filled the form in Brave. The Termux:Widget shortcut `tgfill-brave` now starts `python -m termux_grok form serve --yes` like `tgfill-chrome` (with a wake lock while it runs). `form clip` stays available as a fallback for when the page cannot reach Termux (for example an older Brave build or a site that blocks `127.0.0.1`).

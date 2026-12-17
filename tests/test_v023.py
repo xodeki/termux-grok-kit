@@ -41,21 +41,29 @@ class FormArgs(unittest.TestCase):
 
 class Shortcuts(unittest.TestCase):
     def test_files(self):
-        for name, cmd in (("tgfill-chrome", "form serve --yes"), ("tgfill-brave", "form serve --yes")):
+        for name, cmd in (("tgfill-serve", "form serve --yes"), ("tgfill-clip", "form clip --yes")):
             f = SC / name
             text = f.read_text()
             self.assertTrue(text.startswith("#!/data/data/com.termux/files/usr/bin/bash\n"))
             self.assertIn(f'python -m termux_grok {cmd} "$@"', text)
             self.assertIn('${TERMUX_GROK_DIR:-$HOME/termux-grok-kit}', text)
             self.assertTrue(os.access(f, os.X_OK), name)
-        self.assertIn("termux-wake-lock", (SC / "tgfill-chrome").read_text())
-        self.assertIn("termux-wake-lock", (SC / "tgfill-brave").read_text())
+        self.assertIn("termux-wake-lock", (SC / "tgfill-serve").read_text())
+        self.assertIn("Chrome / Firefox / Brave", (SC / "tgfill-serve").read_text())
+        self.assertNotIn("termux-wake-lock", (SC / "tgfill-clip").read_text())
+        for old in ("tgfill-chrome", "tgfill-brave"):
+            self.assertFalse((SC / old).exists(), old)       # merged into tgfill-serve in v0.2.10
+        self.assertEqual(sorted(p.name for p in SC.iterdir()), ["otp", "tgfill-clip", "tgfill-serve"])
         self.assertTrue(os.access(INSTALL, os.X_OK))
 
     @unittest.skipUnless(BASH, "bash not found")
     def test_syntax(self):
-        for f in (SC / "tgfill-chrome", SC / "tgfill-brave", INSTALL):
+        for f in (SC / "tgfill-serve", SC / "tgfill-clip", INSTALL):
             subprocess.run([BASH, "-n", str(f)], check=True)
+
+    def visible(self, dest):
+        """Names Termux:Widget would list: it skips files and folders whose name starts with a dot."""
+        return sorted(p.name for p in dest.iterdir() if not p.name.startswith("."))
 
     @unittest.skipUnless(BASH, "bash not found")
     def test_install_skips_existing_unless_force(self):
@@ -66,25 +74,59 @@ class Shortcuts(unittest.TestCase):
             r = run()
             self.assertEqual(r.returncode, 0, r.stderr)
             dest = Path(home) / ".shortcuts"
-            for name in ("tgfill-chrome", "tgfill-brave", "otp"):
+            for name in ("tgfill-serve", "tgfill-clip", "otp"):
                 self.assertTrue(os.access(dest / name, os.X_OK))
             self.assertIn("Termux:Widget", r.stdout)
-            (dest / "tgfill-chrome").write_text("mine\n")
+            self.assertFalse((dest / ".backup").exists())     # nothing to back up
+            (dest / "tgfill-serve").write_text("mine\n")
             r = run()
             self.assertIn("kept:", r.stdout)
-            self.assertEqual((dest / "tgfill-chrome").read_text(), "mine\n")
+            self.assertEqual((dest / "tgfill-serve").read_text(), "mine\n")
             r = run("--force")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("backup:", r.stdout)
-            self.assertEqual((dest / "tgfill-chrome").read_text(), (SC / "tgfill-chrome").read_text())
-            baks = list(dest.glob("tgfill-chrome.bak-*"))
+            self.assertEqual((dest / "tgfill-serve").read_text(), (SC / "tgfill-serve").read_text())
+            baks = list((dest / ".backup").glob("tgfill-serve.bak-*"))
             self.assertEqual(len(baks), 1)
             self.assertEqual(baks[0].read_text(), "mine\n")
+            # backups never show up in the widget: nothing matching *.bak-* outside .backup
+            self.assertEqual(self.visible(dest), ["otp", "tgfill-clip", "tgfill-serve"])
             self.assertEqual(run("--bogus").returncode, 2)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    @unittest.skipUnless(BASH, "bash not found")
+    def test_old_shortcuts_and_old_backups_move_to_hidden_backup_dir(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            dest = Path(home) / ".shortcuts"
+            dest.mkdir()
+            files = {"tgfill-chrome": "chrome\n", "tgfill-brave": "brave\n",
+                     "tgfill-chrome.bak-20261217-100000": "b1\n", "otp.bak-20261216-090000": "b2\n",
+                     "my-own.sh": "mine\n", "myshortcut.bak-1": "mine2\n"}
+            for n, c in files.items():
+                (dest / n).write_text(c)
+            r = subprocess.run([BASH, str(INSTALL)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.visible(dest), ["my-own.sh", "myshortcut.bak-1", "otp",
+                                                  "tgfill-clip", "tgfill-serve"])
+            self.assertEqual((dest / "my-own.sh").read_text(), "mine\n")
+            self.assertEqual((dest / "myshortcut.bak-1").read_text(), "mine2\n")   # not ours: untouched
+            bk = dest / ".backup"
+            self.assertEqual((bk / "tgfill-chrome.bak-20261217-100000").read_text(), "b1\n")
+            self.assertEqual((bk / "otp.bak-20261216-090000").read_text(), "b2\n")
+            moved_chrome = [p for p in bk.glob("tgfill-chrome.bak-*") if p.name != "tgfill-chrome.bak-20261217-100000"]
+            self.assertEqual(len(moved_chrome), 1)
+            self.assertEqual(moved_chrome[0].read_text(), "chrome\n")
+            moved_brave = list(bk.glob("tgfill-brave.bak-*"))
+            self.assertEqual(len(moved_brave), 1)
+            self.assertEqual(moved_brave[0].read_text(), "brave\n")
+            self.assertIn("moved old shortcut:", r.stdout)
+            self.assertIn("moved old backup:", r.stdout)
+            # running again changes nothing
+            before = sorted(p.name for p in bk.iterdir())
+            r = subprocess.run([BASH, str(INSTALL)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("moved", r.stdout)
+            self.assertEqual(sorted(p.name for p in bk.iterdir()), before)
 
 
 class OtpShortcut(unittest.TestCase):
